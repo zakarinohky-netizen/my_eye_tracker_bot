@@ -32,26 +32,16 @@ STATE_FILE = Path(os.getenv("STATE_FILE", "state.json"))
 
 dp = Dispatcher()
 
-# Пользователи, нажавшие /start (им можно писать)
 started_users: set[int] = set()
-
-# Бизнес-соединения: business_connection_id -> owner user_id
 business_owners: dict[str, int] = {}
-
-# Привязка бизнес-соединения к тому, кто нажал /start (переопределяет владельца)
 started_owner_override: dict[str, int] = {}
-
-# chat_id -> recipient user_id (для удаления без conn_id)
 chat_owners: dict[int, int] = {}
 
-# Кэш текстов: (chat_id, msg_id) -> (text, user_info)
-messages_cache: dict[tuple[int, int], tuple[str, str]] = {}
+# Кэш: (chat_id, msg_id) -> {"text": str, "user": str, "user_id": int, "photo": str|None, "view_once": bool}
+messages_cache: dict[tuple[int, int], dict] = {}
 
-# Временные фото: (recipient_id, bot_message_id) -> local_path
 pending_photos: dict[tuple[int, int], str] = {}
 pending_meta: dict[tuple[int, int], dict] = {}
-
-# Сохранённые фото (по owner_id)
 saved_photos: list[dict] = []
 
 
@@ -67,13 +57,6 @@ def load_state() -> None:
         started_owner_override = {k: int(v) for k, v in data.get("override", {}).items()}
         chat_owners = {int(k): int(v) for k, v in data.get("chat_owners", {}).items()}
         saved_photos = data.get("saved_photos", [])
-        logging.info(
-            "State loaded: started=%s, conns=%s, chats=%s, saved=%s",
-            len(started_users),
-            len(business_owners),
-            len(chat_owners),
-            len(saved_photos),
-        )
     except Exception as e:
         logging.error("Ошибка чтения state.json: %s", e)
 
@@ -97,16 +80,38 @@ def save_state() -> None:
         logging.error("Ошибка записи state.json: %s", e)
 
 
-def format_user(msg: Message) -> str:
+def escape_html(s: str | None) -> str:
+    if not s:
+        return ""
+    return (
+        s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def format_user_html(msg: Message) -> str:
+    """Как на скриншоте: Имя (@username) [id]"""
     if not msg.from_user:
         return "Неизвестный пользователь"
-    name = msg.from_user.full_name
-    username = f"@{msg.from_user.username}" if msg.from_user.username else "без username"
-    return f"{name} ({username}) [{msg.from_user.id}]"
+    name = escape_html(msg.from_user.full_name)
+    uid = msg.from_user.id
+    username = msg.from_user.username
+    if username:
+        return f"{name} (@{escape_html(username)}) [{uid}]"
+    return f"{name} [id:{uid}]"
+
+
+def format_user_from_cache(info: dict) -> str:
+    name = escape_html(info.get("name") or "Неизвестный пользователь")
+    username = info.get("username")
+    uid = info.get("user_id")
+    if username:
+        return f"{name} (@{escape_html(username)}) [{uid}]"
+    return f"{name} [{uid}]"
 
 
 def resolve_recipient(conn_id: str | None, chat_id: int | None = None) -> int:
-    """Кому отправлять уведомление по событию из бизнес-чата."""
     if conn_id and conn_id in started_owner_override:
         return started_owner_override[conn_id]
     if chat_id is not None and chat_id in chat_owners:
@@ -118,18 +123,33 @@ def resolve_recipient(conn_id: str | None, chat_id: int | None = None) -> int:
     return ADMIN_ID
 
 
+async def send_photo_notice(bot: Bot, user_id: int, text: str, photo: Path) -> int | None:
+    try:
+        sent = await bot.send_document(
+            user_id,
+            FSInputFile(photo),
+            caption=text,
+            parse_mode="HTML",
+        )
+        return sent.message_id
+    except Exception as e:
+        logging.error("Ошибка отправки фото %s: %s", user_id, e)
+        return None
+
+
 async def notify_user(bot: Bot, user_id: int, text: str, photo: Path | None = None) -> int | None:
     try:
-        await bot.send_message(user_id, text)
         if photo and photo.exists():
             sent = await bot.send_document(
                 user_id,
                 FSInputFile(photo),
-                caption="↩️ Ответьте (Reply) на это фото, чтобы сохранить его навсегда.",
+                caption=text,
+                parse_mode="HTML",
             )
             return sent.message_id
+        await bot.send_message(user_id, text, parse_mode="HTML")
     except Exception as e:
-        logging.error("Не удалось отправить пользователю %s: %s", user_id, e)
+        logging.error("Не удалось отправить %s: %s", user_id, e)
     return None
 
 
@@ -139,17 +159,14 @@ async def handle_start(message: Message) -> None:
         return
     uid = message.from_user.id
     started_users.add(uid)
-
-    # Всё, что приходит из бизнес-чатов, направляем этому пользователю
     for conn_id in list(business_owners.keys()):
         started_owner_override[conn_id] = uid
-
     save_state()
-    logging.info("/start от %s — назначен получателем", uid)
     await message.answer(
         "Бот запущен.\n"
-        "Теперь уведомления (удалённые/изменённые сообщения и фото) приходят сюда.\n"
-        "• Ответьте (Reply) на фото — оно сохранится навсегда.\n"
+        "• Удалённые/изменённые сообщения приходят автоматически.\n"
+        "• Фото (включая одноразовые) приходят временно.\n"
+        "• Ответьте (Reply) на фото — сохранится навсегда.\n"
         "• /saved — ваши сохранённые фото."
     )
 
@@ -163,18 +180,12 @@ async def handle_saved(message: Message) -> None:
     if not mine:
         await message.answer("У вас пока нет сохранённых фото.")
         return
-    await message.answer(f"Ваших сохранённых фото: {len(mine)}. Показываю последние 10:")
     for item in mine[-10:]:
         p = Path(item["path"])
         if p.exists():
             await message.answer_document(
                 FSInputFile(p),
-                caption=(
-                    f"msg_id={item.get('msg_id')} | чат={item.get('chat_id')}\n"
-                    f"от: {item.get('user')}\n"
-                    f"подпись: {item.get('caption')}\n"
-                    f"сохранено: {item.get('saved_at')}"
-                ),
+                caption=f"msg_id={item.get('msg_id')} | чат={item.get('chat_id')}",
             )
 
 
@@ -185,71 +196,67 @@ async def on_business_connection(connection: BusinessConnection) -> None:
         started_owner_override[connection.id] = next(iter(started_users))
     save_state()
     logging.info(
-        "BUSINESS CONNECTION: id=%s | owner=%s | enabled=%s | recipient=%s",
+        "BUSINESS CONNECTION: id=%s owner=%s enabled=%s",
         connection.id,
         connection.user.id,
         connection.is_enabled,
-        resolve_recipient(connection.id),
     )
 
 
-# ---------- ВХОДЯЩИЕ ТЕКСТОВЫЕ ----------
+# ---------- ЛОВИМ ВСЁ ----------
 
-@dp.message(F.text)
-@dp.business_message(F.text)
-async def cache_text(message: Message) -> None:
-    if not message.text or message.text.startswith("/"):
-        return
-    info = format_user(message)
-    messages_cache[(message.chat.id, message.message_id)] = (message.text, info)
+def build_cache_entry(message: Message, photo_path: str | None = None) -> dict:
+    fu = message.from_user
+    return {
+        "text": message.text or message.caption or "",
+        "name": fu.full_name if fu else "Неизвестный пользователь",
+        "username": fu.username if fu else None,
+        "user_id": fu.id if fu else 0,
+        "photo": photo_path,
+        "view_once": bool(getattr(message, "has_media_spoiler", False)),
+        "content_type": message.content_type,
+    }
+
+
+@dp.business_message()
+async def on_any_business_message(message: Message, bot: Bot) -> None:
+    conn_id = getattr(message, "business_connection_id", None)
+    recipient = resolve_recipient(conn_id, message.chat.id)
+    chat_owners[message.chat.id] = recipient
+    save_state()
+
+    photo_path_str = None
+    if message.photo:
+        photo = message.photo[-1]
+        unique = photo.file_unique_id
+        filename = f"{message.chat.id}_{message.message_id}_{unique}.jpg"
+        path = TEMP_DIR / filename
+        try:
+            file = await bot.get_file(photo.file_id)
+            await bot.download_file(file.file_path, destination=path)
+            photo_path_str = str(path)
+        except Exception as e:
+            logging.error("Ошибка скачивания фото: %s", e)
+
+    entry = build_cache_entry(message, photo_path_str)
+    key = (message.chat.id, message.message_id)
+    messages_cache[key] = entry
     if len(messages_cache) > 5000:
         oldest = next(iter(messages_cache))
         messages_cache.pop(oldest, None)
 
-
-# ---------- ФОТО / ОДНОРАЗОВЫЕ ----------
-
-@dp.message(F.photo)
-@dp.business_message(F.photo)
-async def save_photo(message: Message, bot: Bot) -> None:
-    photo = message.photo[-1]
-    file_id = photo.file_id
-    unique = photo.file_unique_id
-    caption = message.caption or "(без подписи)"
-    view_once = bool(getattr(message, "has_media_spoiler", False))
-
-    filename = f"{message.chat.id}_{message.message_id}_{unique}.jpg"
-    path = TEMP_DIR / filename
-    saved = False
-    try:
-        file = await bot.get_file(file_id)
-        await bot.download_file(file.file_path, destination=path)
-        saved = True
-    except Exception as e:
-        logging.error("Ошибка скачивания фото: %s", e)
-
-    info = format_user(message)
-    messages_cache[(message.chat.id, message.message_id)] = (
-        f"[ФОТО{' (одноразовое)' if view_once else ''}] {message.caption or ''}".strip(),
-        info,
-    )
-
-    if saved:
-        conn_id = getattr(message, "business_connection_id", None)
-        recipient = resolve_recipient(conn_id, message.chat.id)
-        chat_owners[message.chat.id] = recipient
-        save_state()
-        sent_id = await notify_user(
-            bot,
-            recipient,
-            f"📷 Получено {'одноразовое ' if view_once else ''}фото\n"
-            f"Чат: {message.chat.id}\n"
-            f"От: {info}\n"
-            f"msg_id: {message.message_id}\n"
-            f"Подпись: {caption}\n"
-            f"↩️ Ответьте (Reply), чтобы сохранить.",
-            photo=path,
+    # Если фото — отправляем получателю
+    if message.photo and photo_path_str:
+        path = Path(photo_path_str)
+        info = format_user_html(message)
+        caption = escape_html(message.caption or "")
+        text = (
+            f"{info} отправил(а) фото:\n"
+            f"<blockquote>{caption or 'без подписи'}</blockquote>"
+            if caption
+            else f"{info} отправил(а) фото"
         )
+        sent_id = await send_photo_notice(bot, recipient, text, path)
         if sent_id:
             pending_photos[(recipient, sent_id)] = str(path)
             pending_meta[(recipient, sent_id)] = {
@@ -258,6 +265,29 @@ async def save_photo(message: Message, bot: Bot) -> None:
                 "user": info,
                 "caption": caption,
             }
+
+
+@dp.message()
+async def on_any_message(message: Message, bot: Bot) -> None:
+    if message.text and message.text.startswith("/"):
+        return
+    photo_path_str = None
+    if message.photo:
+        photo = message.photo[-1]
+        unique = photo.file_unique_id
+        filename = f"{message.chat.id}_{message.message_id}_{unique}.jpg"
+        path = TEMP_DIR / filename
+        try:
+            file = await bot.get_file(photo.file_id)
+            await bot.download_file(file.file_path, destination=path)
+            photo_path_str = str(path)
+        except Exception as e:
+            logging.error("Ошибка скачивания фото: %s", e)
+    entry = build_cache_entry(message, photo_path_str)
+    messages_cache[(message.chat.id, message.message_id)] = entry
+    if len(messages_cache) > 5000:
+        oldest = next(iter(messages_cache))
+        messages_cache.pop(oldest, None)
 
 
 # ---------- REPLY = СОХРАНИТЬ ----------
@@ -300,33 +330,39 @@ async def handle_reply(message: Message, bot: Bot) -> None:
     await message.answer(f"✅ Фото сохранено навсегда: {dest.name}")
 
 
-# ---------- РЕДАКТИРОВАНИЕ ----------
+# ---------- РЕДАКТИРОВАНИЕ (как на скриншоте) ----------
 
-@dp.edited_message(F.text)
-@dp.edited_business_message(F.text)
+@dp.edited_message()
+@dp.edited_business_message()
 async def on_edited(message: Message, bot: Bot) -> None:
     conn_id = getattr(message, "business_connection_id", None)
     recipient = resolve_recipient(conn_id, message.chat.id)
-    info = format_user(message)
+
     key = (message.chat.id, message.message_id)
-    old = messages_cache.get(key)
-    old_text = old[0] if old else "(не было в кэше)"
-    messages_cache[key] = (message.text or "", info)
+    old_entry = messages_cache.get(key)
+    old_text = old_entry["text"] if old_entry else "(не было в кэше)"
+
+    new_entry = build_cache_entry(message, old_entry.get("photo") if old_entry else None)
+    messages_cache[key] = new_entry
     chat_owners[message.chat.id] = recipient
     save_state()
-    await notify_user(
-        bot,
-        recipient,
-        f"✏️ Сообщение отредактировано\n"
-        f"Чат: {message.chat.id}\n"
-        f"От: {info}\n"
-        f"msg_id={message.message_id}\n"
-        f"Было: {old_text}\n"
-        f"Стало: {message.text}",
+
+    info_html = format_user_html(message)
+    old_html = escape_html(old_text)
+    new_html = escape_html(message.text or message.caption or "")
+
+    text = (
+        f"{info_html} изменил(а) сообщение:\n\n"
+        f"Old:\n"
+        f"<blockquote>{old_html or '(пусто)'}</blockquote>\n\n"
+        f"New:\n"
+        f"<blockquote>{new_html or '(пусто)'}</blockquote>"
     )
 
+    await notify_user(bot, recipient, text)
 
-# ---------- УДАЛЕНИЕ ----------
+
+# ---------- УДАЛЕНИЕ (как на скриншоте) ----------
 
 @dp.deleted_business_messages()
 async def on_deleted(business_deleted: BusinessMessagesDeleted, bot: Bot) -> None:
@@ -335,14 +371,27 @@ async def on_deleted(business_deleted: BusinessMessagesDeleted, bot: Bot) -> Non
     chat_owners[business_deleted.chat.id] = recipient
     save_state()
 
-    lines = [f"🗑 Удалено в чате {business_deleted.chat.id}:"]
     for msg_id in business_deleted.message_ids:
-        cached = messages_cache.pop((business_deleted.chat.id, msg_id), None)
-        if cached:
-            lines.append(f"• {cached[1]} | msg_id={msg_id}\n  {cached[0]}")
+        entry = messages_cache.pop((business_deleted.chat.id, msg_id), None)
+        if entry:
+            info_html = format_user_from_cache(entry)
+            deleted_text = escape_html(entry.get("text") or "")
+            block = (
+                f"{info_html} удалил(а) сообщение:\n\n"
+                f"<blockquote>{deleted_text or '(без текста)'}</blockquote>"
+            )
+            photo_str = entry.get("photo")
+            if photo_str and Path(photo_str).exists():
+                await send_photo_notice(bot, recipient, block, Path(photo_str))
+            else:
+                await notify_user(bot, recipient, block)
         else:
-            lines.append(f"• msg_id={msg_id} (не было в кэше)")
-    await notify_user(bot, recipient, "\n".join(lines))
+            await notify_user(
+                bot,
+                recipient,
+                f"🗑 Удалено в чате {business_deleted.chat.id}:\n"
+                f"• msg_id={msg_id} (не было в кэше)",
+            )
 
 
 async def main() -> None:
