@@ -1,23 +1,13 @@
- """
+"""
 Telegram-система отслеживания изменённых и удалённых сообщений.
 
 Архитектура:
-  1) aiogram 3.x бот — принимает /start, регистрирует пользователей,
-     проводит привязку MTProto-сессии и отправляет персональные уведомления.
-  2) Telethon (MTProto) — юзербот, работающий от имени конкретного пользователя
-     (по его сессии). Он видит редактирования и удаления в чатах этого аккаунта
-     (обычный Bot API этого не умеет — бот не видит чужие чаты и удаления).
-  3) SQLite — хранилище: пользователи, привязки, сообщения, история правок.
-
-Изоляция данных: все записи имеют owner_user_id (id пользователя бота, который
-нажал /start и привязал свой аккаунт). Уведомления по событию уходят ТОЛЬКО
-этому owner_user_id в личку от бота.
-
-Запуск:
-    pip install -r requirements.txt
-    cp .env.example .env
-    # заполнить .env
-    python main.py
+  - aiogram 3.x: /start, привязка MTProto-аккаунта, отправка уведомлений.
+  - Telethon: юзербот, работает от имени привязанного аккаунта, видит
+    редактирования и удаления в его чатах.
+  - SQLite: users, bindings, messages, history.
+  - Изоляция: каждое событие уходит ТОЛЬКО owner_user_id (кто нажал /start
+    и привязал аккаунт) в личку от бота.
 """
 
 import asyncio
@@ -41,12 +31,9 @@ from telethon.errors import (
     PhoneCodeExpiredError,
     SessionPasswordNeededError,
 )
-from telethon.sessions import StringSession
 from telethon.tl.types import Message as TLMessage
 
-# =============================================================================
-#                               КОНФИГУРАЦИЯ
-# =============================================================================
+# ============================ КОНФИГ ============================
 
 load_dotenv()
 
@@ -61,7 +48,7 @@ LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN не задан в .env")
 if not API_ID or not API_HASH:
-    raise RuntimeError("API_ID / API_HASH не заданы в .env (получить на my.telegram.org)")
+    raise RuntimeError("API_ID / API_HASH не заданы в .env")
 
 logging.basicConfig(
     level=getattr(logging, LOG_LEVEL, logging.INFO),
@@ -71,15 +58,10 @@ logging.basicConfig(
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-# Активные Telethon-клиенты: owner_user_id -> TelegramClient
 userbot_clients: dict[int, TelegramClient] = {}
-
-# Промежуточные состояния привязки: owner_user_id -> dict
 login_state: dict[int, dict] = {}
 
-# =============================================================================
-#                               УТИЛИТЫ
-# =============================================================================
+# ============================ УТИЛИТЫ ============================
 
 def escape(s: str | None) -> str:
     return html.escape(s or "", quote=False)
@@ -93,23 +75,15 @@ def session_path_for(owner_user_id: int) -> str:
     return str(SESSIONS_DIR / f"user_{owner_user_id}.session")
 
 
-def format_sender(sender_id: int, name: str | None, username: str | None) -> str:
-    """
-    Формат строго как в требовании:
-    @sender_username (Имя отправителя) (@sender_username) [sender_id]
-    Если username нет — без @.
-    """
+def format_sender(sender_id: int | None, name: str | None, username: str | None) -> str:
     name_esc = escape(name or "Неизвестный")
+    uid = sender_id or "?"
     if username:
-        return f"@{escape(username)} ({name_esc}) (@{escape(username)}) [{sender_id}]"
-    return f"{name_esc} [{sender_id}]"
+        return f"@{escape(username)} ({name_esc}) (@{escape(username)}) [{uid}]"
+    return f"{name_esc} [{uid}]"
 
 
 def content_of_tl(msg: TLMessage) -> tuple[str, str]:
-    """
-    Возвращает (content_type, text_representation) для сообщения Telethon.
-    Если нет текста — плейсхолдер по типу медиа.
-    """
     if getattr(msg, "text", None):
         return "text", msg.text
     if getattr(msg, "photo", None):
@@ -124,14 +98,10 @@ def content_of_tl(msg: TLMessage) -> tuple[str, str]:
         return "audio", "[АУДИО]"
     if getattr(msg, "document", None):
         return "document", "[ФАЙЛ]"
-    if getattr(msg, "gif", None):
-        return "gif", "[GIF]"
     return "other", "[СООБЩЕНИЕ]"
 
 
-# =============================================================================
-#                               БАЗА ДАННЫХ
-# =============================================================================
+# ============================ БАЗА ============================
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -147,8 +117,7 @@ CREATE TABLE IF NOT EXISTS bindings (
     tg_account_id INTEGER,
     tg_username TEXT,
     tg_phone TEXT,
-    bound_at TEXT NOT NULL,
-    FOREIGN KEY(owner_user_id) REFERENCES users(user_id)
+    bound_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -202,12 +171,8 @@ async def register_user(user_id: int, username: str | None, full_name: str | Non
         await db.commit()
 
 
-async def save_binding(
-    owner_user_id: int,
-    tg_account_id: int,
-    tg_username: str | None,
-    tg_phone: str | None,
-) -> None:
+async def save_binding(owner_user_id: int, tg_account_id: int,
+                       tg_username: str | None, tg_phone: str | None) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             """
@@ -241,16 +206,9 @@ async def all_bindings() -> list[dict]:
             return [dict(r) for r in await cur.fetchall()]
 
 
-async def save_message(
-    owner_user_id: int,
-    chat_id: int,
-    message_id: int,
-    sender_id: int | None,
-    sender_username: str | None,
-    sender_name: str | None,
-    content_type: str,
-    text: str,
-) -> None:
+async def save_message(owner_user_id: int, chat_id: int, message_id: int,
+                       sender_id: int | None, sender_username: str | None,
+                       sender_name: str | None, content_type: str, text: str) -> None:
     ts = now_iso()
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
@@ -263,10 +221,8 @@ async def save_message(
                 text = excluded.text,
                 updated_at = excluded.updated_at
             """,
-            (
-                owner_user_id, chat_id, message_id, sender_id,
-                sender_username, sender_name, content_type, text, ts, ts,
-            ),
+            (owner_user_id, chat_id, message_id, sender_id, sender_username,
+             sender_name, content_type, text, ts, ts),
         )
         await db.commit()
 
@@ -285,13 +241,8 @@ async def get_message(owner_user_id: int, chat_id: int, message_id: int) -> dict
             return dict(row) if row else None
 
 
-async def update_on_edit(
-    owner_user_id: int,
-    chat_id: int,
-    message_id: int,
-    old_text: str | None,
-    new_text: str,
-) -> None:
+async def update_on_edit(owner_user_id: int, chat_id: int, message_id: int,
+                         old_text: str | None, new_text: str) -> None:
     ts = now_iso()
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
@@ -324,35 +275,38 @@ async def delete_from_db(owner_user_id: int, chat_id: int, message_id: int) -> N
         await db.commit()
 
 
-# =============================================================================
-#                       ОТПРАВКА УВЕДОМЛЕНИЙ В БОТ
-# =============================================================================
+async def find_recent_message_by_id(owner_user_id: int, message_id: int) -> dict | None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            """
+            SELECT * FROM messages
+             WHERE owner_user_id = ? AND message_id = ?
+             ORDER BY id DESC LIMIT 1
+            """,
+            (owner_user_id, message_id),
+        ) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
 
-async def send_edit_notification(
-    owner_user_id: int,
-    sender_id: int | None,
-    sender_name: str | None,
-    sender_username: str | None,
-    old_text: str | None,
-    new_text: str,
-) -> None:
-    """
-    Визуальный стиль строго по требованию:
-    @sender_username (Имя отправителя) (@sender_username) [sender_id] изменил(а) сообщение:
 
-    Old:
-    | старый текст ”
+# ============================ ОТПРАВКА ============================
 
-    New:
-    | новый текст ”
-    """
-    sender = format_sender(sender_id or 0, sender_name, sender_username)
+async def safe_send(owner_user_id: int, text: str) -> None:
+    try:
+        await bot.send_message(owner_user_id, text, parse_mode=ParseMode.HTML)
+    except Exception as e:
+        logging.error(
+            "Не удалось отправить сообщение owner_user_id=%s: %s",
+            owner_user_id, e,
+        )
 
-    if old_text is None:
-        old_block = "<i>старый текст не найден в БД</i>"
-    else:
-        old_block = escape(old_text)
 
+async def send_edit_notification(owner_user_id: int, sender_id: int | None,
+                                 sender_name: str | None, sender_username: str | None,
+                                 old_text: str | None, new_text: str) -> None:
+    sender = format_sender(sender_id, sender_name, sender_username)
+    old_block = "<i>старый текст не найден в БД</i>" if old_text is None else escape(old_text)
     body = (
         f"{sender} изменил(а) сообщение:\n\n"
         f"Old:\n"
@@ -360,69 +314,29 @@ async def send_edit_notification(
         f"New:\n"
         f"<blockquote>{escape(new_text)} ”</blockquote>"
     )
-
-    try:
-        await bot.send_message(owner_user_id, body, parse_mode=ParseMode.HTML)
-    except Exception as e:
-        logging.error("Не удалось отправить уведомление об изменении %s: %s", owner_user_id, e)
+    await safe_send(owner_user_id, body)
 
 
-async def send_delete_notification(
-    owner_user_id: int,
-    sender_id: int | None,
-    sender_name: str | None,
-    sender_username: str | None,
-    deleted_text: str | None,
-) -> None:
-    """
-    Стиль:
-    @sender_username (Имя отправителя) (@sender_username) [sender_id] удалил(а) сообщение:
-
-    | текст удалённого сообщения ”
-    """
-    sender = format_sender(sender_id or 0, sender_name, sender_username)
-
-    if deleted_text is None:
-        text_block = "<i>текст удалённого сообщения не найден в БД</i>"
-    else:
-        text_block = escape(deleted_text)
-
+async def send_delete_notification(owner_user_id: int, sender_id: int | None,
+                                   sender_name: str | None, sender_username: str | None,
+                                   deleted_text: str | None) -> None:
+    sender = format_sender(sender_id, sender_name, sender_username)
+    text_block = (
+        "<i>текст удалённого сообщения не найден в БД</i>"
+        if deleted_text is None else escape(deleted_text)
+    )
     body = (
         f"{sender} удалил(а) сообщение:\n\n"
         f"<blockquote>{text_block} ”</blockquote>"
     )
-
-    try:
-        await bot.send_message(owner_user_id, body, parse_mode=ParseMode.HTML)
-    except Exception as e:
-        logging.error("Не удалось отправить уведомление об удалении %s: %s", owner_user_id, e)
+    await safe_send(owner_user_id, body)
 
 
-# =============================================================================
-#                         TELETHON: ЮЗЕРБОТ
-# =============================================================================
+# ============================ TELETHON ============================
 
-async def start_userbot(owner_user_id: int) -> TelegramClient | None:
-    """Поднимает Telethon-клиент из сохранённой session-файла и вешает обработчики."""
-    if owner_user_id in userbot_clients:
-        return userbot_clients[owner_user_id]
+def attach_handlers(client: TelegramClient, owner_user_id: int) -> None:
+    """Единственная точка привязки обработчиков — без дублей."""
 
-    path = session_path_for(owner_user_id)
-    if not Path(path).exists():
-        return None
-
-    client = TelegramClient(path, API_ID, API_HASH)
-
-    try:
-        await client.connect()
-        if not await client.is_user_authorized():
-            await client.disconnect()
-            return None
-    except Exception as e:
-        logging.error("Telethon connect для %s: %s", owner_user_id, e)
-        return None
-
-    # ----- Новые сообщения -----
     @client.on(events.NewMessage())
     async def on_new(event: events.NewMessage.Event) -> None:
         try:
@@ -440,13 +354,15 @@ async def start_userbot(owner_user_id: int) -> TelegramClient | None:
             ctype, text = content_of_tl(msg)
             await save_message(
                 owner_user_id, chat_id, message_id,
-                sender_id, sender_username, sender_name,
-                ctype, text,
+                sender_id, sender_username, sender_name, ctype, text,
+            )
+            logging.info(
+                "[NEW] owner=%s chat=%s msg=%s sender=%s text=%r",
+                owner_user_id, chat_id, message_id, sender_id, text,
             )
         except Exception as e:
-            logging.error("on_new %s: %s", owner_user_id, e)
+            logging.error("on_new owner=%s: %s", owner_user_id, e)
 
-    # ----- Редактирование -----
     @client.on(events.MessageEdited())
     async def on_edit(event: events.MessageEdited.Event) -> None:
         try:
@@ -467,22 +383,23 @@ async def start_userbot(owner_user_id: int) -> TelegramClient | None:
             old_text = old_row["text"] if old_row else None
 
             if old_row is None:
-                # Сохраняем хотя бы новую версию
                 await save_message(
                     owner_user_id, chat_id, message_id,
-                    sender_id, sender_username, sender_name,
-                    "text", new_text,
+                    sender_id, sender_username, sender_name, "text", new_text,
                 )
             await update_on_edit(owner_user_id, chat_id, message_id, old_text, new_text)
 
+            logging.info(
+                "[EDIT] owner=%s chat=%s msg=%s old=%r new=%r",
+                owner_user_id, chat_id, message_id, old_text, new_text,
+            )
             await send_edit_notification(
                 owner_user_id, sender_id, sender_name, sender_username,
                 old_text, new_text,
             )
         except Exception as e:
-            logging.error("on_edit %s: %s", owner_user_id, e)
+            logging.error("on_edit owner=%s: %s", owner_user_id, e)
 
-    # ----- Удаление -----
     @client.on(events.MessageDeleted())
     async def on_delete(event: events.MessageDeleted.Event) -> None:
         try:
@@ -490,9 +407,12 @@ async def start_userbot(owner_user_id: int) -> TelegramClient | None:
             for msg_id in event.deleted_ids:
                 row = await get_message(owner_user_id, chat_id or 0, msg_id) if chat_id else None
                 if row is None and chat_id is None:
-                    # В личных чатах Telethon иногда не даёт chat_id в событии.
-                    # Пробуем найти по message_id среди недавних для owner_user_id.
                     row = await find_recent_message_by_id(owner_user_id, msg_id)
+
+                logging.info(
+                    "[DEL] owner=%s chat=%s msg=%s found=%s",
+                    owner_user_id, chat_id, msg_id, bool(row),
+                )
 
                 if row:
                     await send_delete_notification(
@@ -504,37 +424,57 @@ async def start_userbot(owner_user_id: int) -> TelegramClient | None:
                     )
                     await delete_from_db(owner_user_id, row["chat_id"], msg_id)
                 else:
-                    await send_delete_notification(
-                        owner_user_id, None, None, None, None,
-                    )
+                    await send_delete_notification(owner_user_id, None, None, None, None)
         except Exception as e:
-            logging.error("on_delete %s: %s", owner_user_id, e)
+            logging.error("on_delete owner=%s: %s", owner_user_id, e)
 
-    await client.start()
+    logging.info("Обработчики привязаны owner_user_id=%s", owner_user_id)
+
+
+async def start_userbot(owner_user_id: int) -> TelegramClient | None:
+    """Поднимает сессию и вешает обработчики (если ещё не запущен)."""
+    if owner_user_id in userbot_clients:
+        return userbot_clients[owner_user_id]
+
+    path = session_path_for(owner_user_id)
+    if not Path(path).exists():
+        logging.warning("Сессия для owner_user_id=%s не найдена: %s", owner_user_id, path)
+        return None
+
+    client = TelegramClient(path, API_ID, API_HASH)
+
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            logging.warning("Сессия owner_user_id=%s не авторизована", owner_user_id)
+            await client.disconnect()
+            return None
+    except Exception as e:
+        logging.error("Telethon connect owner=%s: %s", owner_user_id, e)
+        return None
+
+    attach_handlers(client, owner_user_id)
     userbot_clients[owner_user_id] = client
-    logging.info("Юзербот запущен для owner_user_id=%s", owner_user_id)
+
+    # Проверка, что бот может писать владельцу
+    try:
+        await bot.send_message(
+            owner_user_id,
+            "🔄 Мониторинг возобновлён после перезапуска.",
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception as e:
+        logging.error(
+            "⚠️ Бот НЕ МОЖЕТ писать owner_user_id=%s. "
+            "Владелец должен нажать /start в боте. Ошибка: %s",
+            owner_user_id, e,
+        )
+
+    logging.info("Юзербот запущен owner_user_id=%s", owner_user_id)
     return client
 
 
-async def find_recent_message_by_id(owner_user_id: int, message_id: int) -> dict | None:
-    """Fallback-поиск: если событие удаления пришло без chat_id."""
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        async with db.execute(
-            """
-            SELECT * FROM messages
-             WHERE owner_user_id = ? AND message_id = ?
-             ORDER BY id DESC LIMIT 1
-            """,
-            (owner_user_id, message_id),
-        ) as cur:
-            row = await cur.fetchone()
-            return dict(row) if row else None
-
-
-# =============================================================================
-#                     AIOGRAM: /start, привязка аккаунта
-# =============================================================================
+# ============================ AIOGRAM ============================
 
 @dp.message(CommandStart())
 async def handle_start(message: TgMessage) -> None:
@@ -546,17 +486,18 @@ async def handle_start(message: TgMessage) -> None:
 
     binding = await get_binding(user.id)
     if binding:
+        # На всякий случай убеждаемся, что юзербот запущен
+        await start_userbot(user.id)
         await message.answer(
             "✅ Мониторинг активен для вашего аккаунта.\n"
-            "Уведомления об изменённых и удалённых сообщениях будут приходить сюда."
+            "Уведомления об изменённых и удалённых сообщениях приходят сюда."
         )
         return
 
     await message.answer(
-        "👋 Для начала работы нужно привязать ваш Telegram-аккаунт (MTProto), "
+        "👋 Для начала работы привяжите ваш Telegram-аккаунт (MTProto), "
         "чтобы бот видел редактирования и удаления в ваших чатах.\n\n"
-        "Отправьте свой номер телефона в формате <code>+380XXXXXXXXX</code> "
-        "или команду /bind для повторной привязки.",
+        "Отправьте свой номер телефона в формате <code>+380XXXXXXXXX</code>.",
         parse_mode=ParseMode.HTML,
     )
 
@@ -577,9 +518,11 @@ async def handle_status(message: TgMessage) -> None:
         return
     binding = await get_binding(user.id)
     if binding:
+        running = user.id in userbot_clients
         await message.answer(
             f"✅ Аккаунт привязан: @{escape(binding.get('tg_username') or '?')} "
-            f"[{binding.get('tg_account_id')}]"
+            f"[{binding.get('tg_account_id')}]\n"
+            f"Юзербот запущен: {'да' if running else 'нет'}"
         )
     else:
         await message.answer("❌ Аккаунт ещё не привязан. Нажмите /start или /bind.")
@@ -587,24 +530,16 @@ async def handle_status(message: TgMessage) -> None:
 
 @dp.message()
 async def handle_login_flow(message: TgMessage) -> None:
-    """
-    Обработка шагов привязки MTProto:
-      1) телефон
-      2) код (с возможным 2FA)
-    """
     user = message.from_user
     if not user:
         return
 
     state = login_state.get(user.id)
     if not state:
-        # Не команда и нет активного состояния — подсказка
-        await message.answer("Нажмите /start, чтобы настроить отслеживание.")
         return
 
     stage = state.get("stage")
 
-    # ---- Шаг 1: телефон ----
     if stage == "phone":
         phone = (message.text or "").strip()
         if not phone.startswith("+"):
@@ -618,8 +553,8 @@ async def handle_login_flow(message: TgMessage) -> None:
             await client.connect()
             send_code = await client.send_code_request(phone)
         except FloodWaitError as fw:
-            await message.answer(f"Слишком много попыток. Подождите {fw.seconds} сек.")
             await client.disconnect()
+            await message.answer(f"Слишком много попыток. Подождите {fw.seconds} сек.")
             return
         except Exception as e:
             await client.disconnect()
@@ -632,13 +567,9 @@ async def handle_login_flow(message: TgMessage) -> None:
             "phone_code_hash": send_code.phone_code_hash,
             "client": client,
         }
-        await message.answer(
-            "Мы отправили код в Telegram (не в SMS). Введите код сюда.\n"
-            "Если включён 2FA — после кода потребуется пароль."
-        )
+        await message.answer("Введите код из Telegram (не SMS).")
         return
 
-    # ---- Шаг 2: код ----
     if stage == "code":
         code = (message.text or "").strip().replace(" ", "")
         phone = state["phone"]
@@ -665,10 +596,9 @@ async def handle_login_flow(message: TgMessage) -> None:
 
         me = await client.get_me()
         await save_binding(user.id, me.id, getattr(me, "username", None), phone)
-
         login_state.pop(user.id, None)
         userbot_clients[user.id] = client
-        await attach_handlers(client, user.id)
+        attach_handlers(client, user.id)
 
         await message.answer(
             "✅ Аккаунт привязан. Мониторинг активен.\n"
@@ -676,7 +606,6 @@ async def handle_login_flow(message: TgMessage) -> None:
         )
         return
 
-    # ---- Шаг 3: 2FA пароль ----
     if stage == "password":
         password = (message.text or "").strip()
         phone = state["phone"]
@@ -693,10 +622,9 @@ async def handle_login_flow(message: TgMessage) -> None:
 
         me = await client.get_me()
         await save_binding(user.id, me.id, getattr(me, "username", None), phone)
-
         login_state.pop(user.id, None)
         userbot_clients[user.id] = client
-        await attach_handlers(client, user.id)
+        attach_handlers(client, user.id)
 
         await message.answer(
             "✅ Аккаунт привязан. Мониторинг активен.\n"
@@ -705,100 +633,11 @@ async def handle_login_flow(message: TgMessage) -> None:
         return
 
 
-async def attach_handlers(client: TelegramClient, owner_user_id: int) -> None:
-    """Вешает обработчики на уже авторизованный клиент (после входа)."""
-
-    @client.on(events.NewMessage())
-    async def on_new(event: events.NewMessage.Event) -> None:
-        try:
-            msg: TLMessage = event.message
-            chat_id = msg.chat_id
-            message_id = msg.id
-            sender = await msg.get_sender()
-            sender_id = getattr(sender, "id", None)
-            sender_username = getattr(sender, "username", None)
-            sender_name = (
-                getattr(sender, "first_name", None)
-                or getattr(sender, "title", None)
-                or "Неизвестный"
-            )
-            ctype, text = content_of_tl(msg)
-            await save_message(
-                owner_user_id, chat_id, message_id,
-                sender_id, sender_username, sender_name,
-                ctype, text,
-            )
-        except Exception as e:
-            logging.error("on_new %s: %s", owner_user_id, e)
-
-    @client.on(events.MessageEdited())
-    async def on_edit(event: events.MessageEdited.Event) -> None:
-        try:
-            msg: TLMessage = event.message
-            chat_id = msg.chat_id
-            message_id = msg.id
-            sender = await msg.get_sender()
-            sender_id = getattr(sender, "id", None)
-            sender_username = getattr(sender, "username", None)
-            sender_name = (
-                getattr(sender, "first_name", None)
-                or getattr(sender, "title", None)
-                or "Неизвестный"
-            )
-            _, new_text = content_of_tl(msg)
-
-            old_row = await get_message(owner_user_id, chat_id, message_id)
-            old_text = old_row["text"] if old_row else None
-
-            if old_row is None:
-                await save_message(
-                    owner_user_id, chat_id, message_id,
-                    sender_id, sender_username, sender_name,
-                    "text", new_text,
-                )
-            await update_on_edit(owner_user_id, chat_id, message_id, old_text, new_text)
-
-            await send_edit_notification(
-                owner_user_id, sender_id, sender_name, sender_username,
-                old_text, new_text,
-            )
-        except Exception as e:
-            logging.error("on_edit %s: %s", owner_user_id, e)
-
-    @client.on(events.MessageDeleted())
-    async def on_delete(event: events.MessageDeleted.Event) -> None:
-        try:
-            chat_id = event.chat_id
-            for msg_id in event.deleted_ids:
-                row = await get_message(owner_user_id, chat_id or 0, msg_id) if chat_id else None
-                if row is None and chat_id is None:
-                    row = await find_recent_message_by_id(owner_user_id, msg_id)
-
-                if row:
-                    await send_delete_notification(
-                        owner_user_id,
-                        row.get("sender_id"),
-                        row.get("sender_name"),
-                        row.get("sender_username"),
-                        row.get("text"),
-                    )
-                    await delete_from_db(owner_user_id, row["chat_id"], msg_id)
-                else:
-                    await send_delete_notification(owner_user_id, None, None, None, None)
-        except Exception as e:
-            logging.error("on_delete %s: %s", owner_user_id, e)
-
-    logging.info("Обработчики повешены для owner_user_id=%s", owner_user_id)
-
-
-# =============================================================================
-#                               MAIN
-# =============================================================================
+# ============================ MAIN ============================
 
 async def main() -> None:
     await init_db()
 
-    # Поднимаем сохранённые сессии (если есть)
     for b in await all_bindings():
         try:
             await start_userbot(b["owner_user_id"])
