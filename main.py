@@ -16,9 +16,7 @@ logging.basicConfig(
 )
 
 TOKEN = os.getenv("BOT_TOKEN")
-# Ваш личный Telegram user_id (число), куда бот будет присылать уведомления.
-# Узнать можно у @userinfobot. Обязательно нажмите /start у @my_eye_tracker_bot!
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+ADMIN_ID = int(os.getenv("ADMIN_ID", "8186302179"))
 
 dp = Dispatcher()
 
@@ -35,10 +33,6 @@ def format_user(msg: Message) -> str:
 
 
 async def notify_admin(bot: Bot, text: str) -> None:
-    """Отправляет уведомление в личку админу (чату с @my_eye_tracker_bot)."""
-    if not ADMIN_ID:
-        logging.warning("ADMIN_ID не задан — уведомление не отправлено. Текст: %s", text)
-        return
     try:
         await bot.send_message(ADMIN_ID, text)
         logging.info("Уведомление отправлено админу %s", ADMIN_ID)
@@ -55,11 +49,7 @@ async def handle_start(message: Message) -> None:
         message.chat.id,
         message.from_user.id if message.from_user else None,
     )
-    await message.answer(
-        "Бот запущен.\n"
-        f"Ваш user_id: {message.from_user.id if message.from_user else '?'}\n"
-        "Укажите его в переменной ADMIN_ID на Railway, чтобы получать уведомления об удалении."
-    )
+    await message.answer("Бот запущен и отслеживает удалённые сообщения.")
 
 
 @dp.business_connection()
