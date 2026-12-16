@@ -9,12 +9,14 @@ from aiogram import Bot, Dispatcher
 from aiogram.filters import CommandStart
 from aiogram.types import Message
 from telethon import TelegramClient, events
+from telethon.sessions import StringSession
 
-# === НАСТРОЙКИ ===
+# === НАСТРОЙКИ (задай в Railway Variables или прямо здесь) ===
 API_ID = int(os.environ.get("API_ID", "12345678"))
 API_HASH = os.environ.get("API_HASH", "0123456789abcdef0123456789abcdef")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "8186302179"))
+TELETHON_SESSION = os.environ.get("TELETHON_SESSION", "").strip()
 SESSION_NAME = os.environ.get("SESSION_NAME", "my_account_session")
 DB_PATH = os.environ.get("DB_PATH", "messages.db")
 HISTORY_LIMIT_PER_DIALOG = int(os.environ.get("HISTORY_LIMIT_PER_DIALOG", "50"))
@@ -217,7 +219,6 @@ async def notify_admin(bot: Bot, text: str) -> None:
 
 
 async def warmup_history(client: TelegramClient, db: MessageDatabase, limit: int) -> None:
-    """Загружает последние сообщения из диалогов, чтобы они были в БД до удаления/правки."""
     if limit <= 0:
         return
     loaded = 0
@@ -256,11 +257,17 @@ async def run_bot_polling(bot: Bot, dp: Dispatcher) -> None:
             await asyncio.sleep(5)
 
 
+def build_telethon_client() -> TelegramClient:
+    if TELETHON_SESSION:
+        return TelegramClient(StringSession(TELETHON_SESSION), API_ID, API_HASH)
+    return TelegramClient(SESSION_NAME, API_ID, API_HASH)
+
+
 async def main() -> None:
     db = MessageDatabase(DB_PATH)
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher()
-    client = TelegramClient(SESSION_NAME, API_ID, API_HASH)
+    client = build_telethon_client()
 
     @dp.message(CommandStart())
     async def cmd_start(message: Message) -> None:
@@ -376,6 +383,10 @@ async def main() -> None:
         logger.info("Бот авторизован: @%s (id=%s)", bot_info.username, bot_info.id)
         bot_task = asyncio.create_task(run_bot_polling(bot, dp))
 
+        if not TELETHON_SESSION:
+            logger.warning(
+                "TELETHON_SESSION не задан: на Railway интерактивный ввод телефона/кода недоступен."
+            )
         await client.start()
         logger.info("Telethon-клиент запущен.")
         await warmup_history(client, db, HISTORY_LIMIT_PER_DIALOG)
@@ -394,3 +405,4 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         logger.info("Остановлено пользователем.")
+    
