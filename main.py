@@ -16,9 +16,13 @@ logging.basicConfig(
 )
 
 TOKEN = os.getenv("BOT_TOKEN")
+# Ваш личный Telegram user_id (число), куда бот будет присылать уведомления.
+# Узнать можно у @userinfobot. Обязательно нажмите /start у @my_eye_tracker_bot!
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+
 dp = Dispatcher()
 
-# Хранилище последних сообщений в памяти: (chat_id, message_id) -> (text, user_info)
+# Кэш сообщений: (chat_id, message_id) -> (text, user_info)
 messages_cache: dict[tuple[int, int], tuple[str, str]] = {}
 
 
@@ -30,14 +34,34 @@ def format_user(msg: Message) -> str:
     return f"{name} ({username}) [{msg.from_user.id}]"
 
 
+async def notify_admin(bot: Bot, text: str) -> None:
+    """Отправляет уведомление в личку админу (чату с @my_eye_tracker_bot)."""
+    if not ADMIN_ID:
+        logging.warning("ADMIN_ID не задан — уведомление не отправлено. Текст: %s", text)
+        return
+    try:
+        await bot.send_message(ADMIN_ID, text)
+        logging.info("Уведомление отправлено админу %s", ADMIN_ID)
+    except Exception as e:
+        logging.error("Не удалось отправить уведомление админу %s: %s", ADMIN_ID, e)
+
+
 @dp.message(CommandStart())
 async def handle_start(message: Message) -> None:
     user_info = format_user(message)
-    logging.info("Команда /start от %s в чате %s", user_info, message.chat.id)
-    await message.answer("Бот запущен и отслеживает сообщения.")
+    logging.info(
+        "/start от %s | chat_id=%s | user_id=%s",
+        user_info,
+        message.chat.id,
+        message.from_user.id if message.from_user else None,
+    )
+    await message.answer(
+        "Бот запущен.\n"
+        f"Ваш user_id: {message.from_user.id if message.from_user else '?'}\n"
+        "Укажите его в переменной ADMIN_ID на Railway, чтобы получать уведомления об удалении."
+    )
 
 
-# Логируем установку/отключение бизнес-соединения
 @dp.business_connection()
 async def on_business_connection(connection: BusinessConnection) -> None:
     logging.info(
@@ -58,7 +82,6 @@ async def save_text_message(message: Message) -> None:
     key = (message.chat.id, message.message_id)
     messages_cache[key] = (message.text, user_info)
 
-    # Ограничиваем размер кэша, чтобы не расходовать лишнюю память
     if len(messages_cache) > 5000:
         oldest_key = next(iter(messages_cache))
         messages_cache.pop(oldest_key, None)
@@ -76,19 +99,22 @@ async def save_text_message(message: Message) -> None:
 @dp.deleted_business_messages()
 async def on_deleted_business_messages(
     business_deleted: BusinessMessagesDeleted,
+    bot: Bot,
 ) -> None:
     logging.info(
-        "Получено событие удаления: business_connection_id=%s | chat_id=%s | message_ids=%s",
+        "Получено событие удаления: conn=%s | chat_id=%s | message_ids=%s",
         business_deleted.business_connection_id,
         business_deleted.chat.id,
         business_deleted.message_ids,
     )
 
+    lines = [f"🗑 Удалено сообщение в чате {business_deleted.chat.id}:"]
     for msg_id in business_deleted.message_ids:
         key = (business_deleted.chat.id, msg_id)
         cached = messages_cache.pop(key, None)
         if cached:
             text, user_info = cached
+            lines.append(f"• {user_info} | msg_id={msg_id}\n  Текст: {text}")
             logging.warning(
                 "УДАЛЕНО в чате %s | %s | msg_id=%s: %s",
                 business_deleted.chat.id,
@@ -97,11 +123,14 @@ async def on_deleted_business_messages(
                 text,
             )
         else:
+            lines.append(f"• msg_id={msg_id} (текста не было в кэше)")
             logging.warning(
                 "УДАЛЕНО в чате %s | msg_id=%s (текста не было в кэше)",
                 business_deleted.chat.id,
                 msg_id,
             )
+
+    await notify_admin(bot, "\n".join(lines))
 
 
 async def main() -> None:
@@ -109,10 +138,8 @@ async def main() -> None:
         raise RuntimeError("BOT_TOKEN is not set")
 
     bot = Bot(token=TOKEN)
-    logging.info("Запуск polling...")
+    logging.info("Запуск polling... ADMIN_ID=%s", ADMIN_ID)
 
-    # Явно указываем все нужные типы обновлений,
-    # иначе Telegram не шлёт business-события (включая deleted_business_messages)
     allowed_updates = [
         "message",
         "business_connection",
