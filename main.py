@@ -25,7 +25,7 @@ PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
 
 dp = Dispatcher()
 
-# Кэш: (chat_id, message_id) -> (text, user_info)
+# Кэш сообщений: (chat_id, message_id) -> (text, user_info)
 messages_cache: dict[tuple[int, int], tuple[str, str]] = {}
 
 
@@ -37,28 +37,16 @@ def format_user(msg: Message) -> str:
     return f"{name} ({username}) [{msg.from_user.id}]"
 
 
-def is_view_once(message: Message) -> bool:
-    """Проверяет, является ли сообщение одноразовым (view-once / spoiler)."""
-    # Aiogram/Telegram: has_media_spoiler — признак спойлера/бомбочки
-    if getattr(message, "has_media_spoiler", False):
-        return True
-    # Иногда признак приходит внутри photo / caption
-    if message.caption and "view once" in message.caption.lower():
-        return True
-    return False
-
-
 async def notify_admin(bot: Bot, text: str, photo_path: Path | None = None) -> None:
     try:
         await bot.send_message(ADMIN_ID, text)
         if photo_path and photo_path.exists():
-            # Отправляем документом — не сжимается, можно открывать сколько угодно раз
+            # Отправляем документом — не сжимается, открывается полностью
             await bot.send_document(
                 ADMIN_ID,
                 FSInputFile(photo_path),
-                caption="📷 Одноразовое фото (бомбочка) сохранено",
+                caption="📷 Одноразовое фото сохранено",
             )
-        logging.info("Уведомление отправлено админу %s", ADMIN_ID)
     except Exception as e:
         logging.error("Не удалось отправить уведомление админу %s: %s", ADMIN_ID, e)
 
@@ -67,8 +55,7 @@ async def notify_admin(bot: Bot, text: str, photo_path: Path | None = None) -> N
 async def handle_start(message: Message) -> None:
     await message.answer(
         "Бот запущен.\n"
-        "Присылаю удалённые и изменённые сообщения, "
-        "а также сохраняю одноразовые фото (бомбочки) от собеседника."
+        "Присылаю сюда удалённые и изменённые сообщения, а также одноразовые фото."
     )
 
 
@@ -82,82 +69,90 @@ async def on_business_connection(connection: BusinessConnection) -> None:
     )
 
 
-# ---------- ТЕКСТ ----------
+# ---------- ЛОВИМ ВСЕ BUSINESS-СООБЩЕНИЯ ----------
 
-@dp.message(F.text)
-@dp.business_message(F.text)
-async def save_text_message(message: Message) -> None:
-    if not message.text:
-        return
-    user_info = format_user(message)
-    key = (message.chat.id, message.message_id)
-    messages_cache[key] = (message.text, user_info)
-
-    if len(messages_cache) > 5000:
-        oldest_key = next(iter(messages_cache))
-        messages_cache.pop(oldest_key, None)
-
+@dp.business_message()
+async def on_any_business_message(message: Message, bot: Bot) -> None:
     logging.info(
-        "[ТЕКСТ] Чат %s | %s | msg_id=%s: %s",
+        "RAW business_message: chat=%s msg_id=%s content_type=%s has_spoiler=%s",
         message.chat.id,
-        user_info,
         message.message_id,
-        message.text,
+        message.content_type,
+        getattr(message, "has_media_spoiler", None),
     )
 
+    # 1. Текст
+    if message.text:
+        user_info = format_user(message)
+        key = (message.chat.id, message.message_id)
+        messages_cache[key] = (message.text, user_info)
 
-# ---------- ФОТО (одноразовые и обычные) ----------
+        if len(messages_cache) > 5000:
+            oldest_key = next(iter(messages_cache))
+            messages_cache.pop(oldest_key, None)
 
-@dp.message(F.photo)
-@dp.business_message(F.photo)
-async def save_photo_message(message: Message, bot: Bot) -> None:
-    if not message.photo:
+        logging.info(
+            "[ТЕКСТ] Чат %s | %s | msg_id=%s: %s",
+            message.chat.id,
+            user_info,
+            message.message_id,
+            message.text,
+        )
         return
 
-    user_info = format_user(message)
-    photo = message.photo[-1]  # максимальное качество
-    file_id = photo.file_id
-    file_unique = photo.file_unique_id
-    caption = message.caption or "(без подписи)"
-    view_once = is_view_once(message)
+    # 2. Фото (обычное или одноразовое)
+    photo_obj = None
+    if message.photo:
+        photo_obj = message.photo[-1]
+    elif (
+        getattr(message, "document", None)
+        and getattr(message.document, "mime_type", None)
+        and message.document.mime_type.startswith("image/")
+    ):
+        photo_obj = message.document
 
-    # Скачиваем СРАЗУ — file_id одноразового фото быстро истекает
-    filename = f"{message.chat.id}_{message.message_id}_{file_unique}.jpg"
-    path = PHOTOS_DIR / filename
-    saved = False
-    try:
-        file = await bot.get_file(file_id)
-        await bot.download_file(file.file_path, destination=path)
-        saved = True
-        logging.info("Фото скачано: %s (view_once=%s)", path, view_once)
-    except Exception as e:
-        logging.error("Не удалось скачать фото %s: %s", file_id, e)
+    if photo_obj:
+        user_info = format_user(message)
+        file_id = photo_obj.file_id
+        file_unique = photo_obj.file_unique_id
+        caption = message.caption or "(без подписи)"
+        view_once = bool(getattr(message, "has_media_spoiler", False))
 
-    # Кэш для удаления
-    key = (message.chat.id, message.message_id)
-    messages_cache[key] = (f"[ФОТО{' (одноразовое)' if view_once else ''}] {message.caption or ''}".strip(), user_info)
+        ext = ".jpg"
+        if getattr(photo_obj, "mime_type", None) == "image/png":
+            ext = ".png"
 
-    logging.info(
-        "[ФОТО] Чат %s | %s | msg_id=%s | view_once=%s | saved=%s",
-        message.chat.id,
-        user_info,
-        message.message_id,
-        view_once,
-        saved,
-    )
+        filename = f"{message.chat.id}_{message.message_id}_{file_unique}{ext}"
+        path = PHOTOS_DIR / filename
+        saved = False
+        try:
+            file = await bot.get_file(file_id)
+            await bot.download_file(file.file_path, destination=path)
+            saved = True
+            logging.info("Фото скачано: %s (view_once=%s)", path, view_once)
+        except Exception as e:
+            logging.error("Ошибка скачивания фото %s: %s", file_id, e)
 
-    # Отправляем только одноразовые фото (и любые другие, если saved)
-    if saved:
+        key = (message.chat.id, message.message_id)
+        messages_cache[key] = (
+            f"[ФОТО{' (одноразовое)' if view_once else ''}] {message.caption or ''}".strip(),
+            user_info,
+        )
+
         await notify_admin(
             bot,
-            f"📷 Получено {'одноразовое (бомбочка) ' if view_once else ''}фото\n"
+            f"📷 Получено {'одноразовое ' if view_once else ''}фото\n"
             f"Чат: {message.chat.id}\n"
             f"От: {user_info}\n"
             f"msg_id: {message.message_id}\n"
             f"Подпись: {caption}\n"
-            f"Скачано: да",
-            photo_path=path,
+            f"Скачано: {'да' if saved else 'НЕТ'}",
+            photo_path=path if saved else None,
         )
+        return
+
+    # 3. Всё остальное — логируем, чтобы видеть, что ещё приходит
+    logging.info("Другое business_message: %s", message)
 
 
 # ---------- РЕДАКТИРОВАНИЕ ----------
@@ -230,12 +225,14 @@ async def on_deleted_business_messages(
     await notify_admin(bot, "\n".join(lines))
 
 
+# ---------- СТАРТ ----------
+
 async def main() -> None:
     if not TOKEN:
         raise RuntimeError("BOT_TOKEN is not set")
 
     bot = Bot(token=TOKEN)
-    logging.info("Запуск polling... ADMIN_ID=%s", ADMIN_ID)
+    logging.info("Запуск polling... ADMIN_ID=%s | PHOTOS_DIR=%s", ADMIN_ID, PHOTOS_DIR.resolve())
 
     allowed_updates = [
         "message",
@@ -245,6 +242,8 @@ async def main() -> None:
         "edited_business_message",
         "deleted_business_messages",
     ]
+    logging.info("allowed_updates: %s", allowed_updates)
+
     await dp.start_polling(bot, allowed_updates=allowed_updates)
 
 
