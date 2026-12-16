@@ -1,234 +1,487 @@
+ """
+Telegram Business-бот на aiogram 3.x.
+Отслеживает удалённые и изменённые сообщения в бизнес-чатах через Bot API
+и присылает владельцу аккаунта уведомления в личку от бота.
+
+Хранилище — SQLite (данные переживают перезапуск Railway).
+Изоляция — по business_connection_id -> owner_user_id.
+
+Запуск:
+    pip install -r requirements.txt
+    python main.py
+"""
+
 import asyncio
+import html
 import logging
 import os
-from pathlib import Path
+from datetime import datetime, timezone
 
-from aiogram import Bot, Dispatcher, F
+import aiosqlite
+from aiogram import Bot, Dispatcher
+from aiogram.enums import ParseMode
 from aiogram.filters import CommandStart
 from aiogram.types import (
     BusinessConnection,
     BusinessMessagesDeleted,
-    FSInputFile,
     Message,
 )
+from dotenv import load_dotenv
+
+load_dotenv()
+
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+DB_PATH = os.getenv("DB_PATH", "business_tracker.db")
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN не задан в .env")
 
 logging.basicConfig(
-    level=logging.INFO,
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 
-TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "8186302179"))
-
-PHOTOS_DIR = Path(os.getenv("PHOTOS_DIR", "photos"))
-PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
-
+bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-# Кэш: (chat_id, message_id) -> (text, user_info)
-messages_cache: dict[tuple[int, int], tuple[str, str]] = {}
+# business_connection_id -> owner_user_id (владелец бизнес-аккаунта)
+business_owners: dict[str, int] = {}
+# chat_id -> owner_user_id
+chat_owners: dict[int, int] = {}
+# Пользователи, нажавшие /start
+started_users: set[int] = set()
 
 
-def format_user(msg: Message) -> str:
-    if not msg.from_user:
-        return "Неизвестный пользователь"
-    name = msg.from_user.full_name
-    username = f"@{msg.from_user.username}" if msg.from_user.username else "без username"
-    return f"{name} ({username}) [{msg.from_user.id}]"
+def escape(s: str | None) -> str:
+    return html.escape(s or "", quote=False)
 
 
-async def notify_admin(bot: Bot, text: str, photo_path: Path | None = None) -> None:
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def format_sender(sender_id: int | None, name: str | None, username: str | None) -> str:
+    """
+    Формат как на скриншоте:
+    @username (Имя) (@username) [id]
+    Если username нет — только имя и id.
+    """
+    name_esc = escape(name or "Неизвестный")
+    uid = sender_id or "?"
+    if username:
+        return f"@{escape(username)} ({name_esc}) (@{escape(username)}) [{uid}]"
+    return f"{name_esc} [{uid}]"
+
+
+def content_type_of(message: Message) -> str:
+    if message.text is not None:
+        return "text"
+    if message.photo:
+        return "photo"
+    if message.sticker:
+        return "sticker"
+    if message.video:
+        return "video"
+    if message.video_note:
+        return "video_note"
+    if message.voice:
+        return "voice"
+    if message.audio:
+        return "audio"
+    if message.document:
+        return "document"
+    if message.animation:
+        return "animation"
+    if message.location:
+        return "location"
+    if message.contact:
+        return "contact"
+    return "other"
+
+
+def extract_text(message: Message) -> str:
+    if message.text:
+        return message.text
+    if message.caption:
+        return message.caption
+    ctype = content_type_of(message)
+    placeholders = {
+        "photo": "[ФОТО]",
+        "sticker": f"[СТИКЕР {message.sticker.emoji or ''}]".strip() if message.sticker else "[СТИКЕР]",
+        "video": "[ВИДЕО]",
+        "video_note": "[КРУЖОК]",
+        "voice": "[ГОЛОСОВОЕ]",
+        "audio": "[АУДИО]",
+        "document": f"[ФАЙЛ {message.document.file_name or ''}]".strip() if message.document else "[ФАЙЛ]",
+        "animation": "[GIF]",
+        "location": "[ГЕОЛОКАЦИЯ]",
+        "contact": "[КОНТАКТ]",
+    }
+    return placeholders.get(ctype, f"[{ctype.upper()}]")
+
+
+# ------------------------- База данных -------------------------
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS business_owners (
+    connection_id TEXT PRIMARY KEY,
+    owner_user_id INTEGER NOT NULL,
+    is_enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS started_users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    full_name TEXT,
+    started_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_user_id INTEGER NOT NULL,
+    connection_id TEXT,
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    sender_id INTEGER,
+    sender_username TEXT,
+    sender_name TEXT,
+    content_type TEXT NOT NULL,
+    text TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    edit_count INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(chat_id, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    old_text TEXT,
+    new_text TEXT,
+    edited_at TEXT NOT NULL
+);
+"""
+
+
+async def init_db() -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.executescript(SCHEMA)
+        await db.commit()
+    logging.info("БД готова: %s", DB_PATH)
+
+
+async def db_save_owner(connection_id: str, owner_user_id: int, is_enabled: bool) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT INTO business_owners (connection_id, owner_user_id, is_enabled, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(connection_id) DO UPDATE SET
+                owner_user_id = excluded.owner_user_id,
+                is_enabled = excluded.is_enabled,
+                updated_at = excluded.updated_at
+            """,
+            (connection_id, owner_user_id, 1 if is_enabled else 0, now_iso()),
+        )
+        await db.commit()
+
+
+async def db_save_started(user_id: int, username: str | None, full_name: str | None) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT INTO started_users (user_id, username, full_name, started_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = excluded.username,
+                full_name = excluded.full_name
+            """,
+            (user_id, username, full_name, now_iso()),
+        )
+        await db.commit()
+
+
+async def db_save_message(
+    owner_user_id: int,
+    connection_id: str | None,
+    chat_id: int,
+    message_id: int,
+    sender_id: int | None,
+    sender_username: str | None,
+    sender_name: str | None,
+    content_type: str,
+    text: str,
+) -> None:
+    ts = now_iso()
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT INTO messages
+                (owner_user_id, connection_id, chat_id, message_id, sender_id,
+                 sender_username, sender_name, content_type, text,
+                 created_at, updated_at, edit_count)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            ON CONFLICT(chat_id, message_id) DO UPDATE SET
+                text = excluded.text,
+                updated_at = excluded.updated_at
+            """,
+            (
+                owner_user_id, connection_id, chat_id, message_id, sender_id,
+                sender_username, sender_name, content_type, text, ts, ts,
+            ),
+        )
+        await db.commit()
+
+
+async def db_get_message(chat_id: int, message_id: int) -> dict | None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM messages WHERE chat_id = ? AND message_id = ?",
+            (chat_id, message_id),
+        ) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+
+async def db_update_on_edit(chat_id: int, message_id: int,
+                            old_text: str | None, new_text: str) -> None:
+    ts = now_iso()
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            UPDATE messages
+               SET text = ?, updated_at = ?, edit_count = edit_count + 1
+             WHERE chat_id = ? AND message_id = ?
+            """,
+            (new_text, ts, chat_id, message_id),
+        )
+        await db.execute(
+            """
+            INSERT INTO history (chat_id, message_id, old_text, new_text, edited_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (chat_id, message_id, old_text, new_text, ts),
+        )
+        await db.commit()
+
+
+async def db_delete_message(chat_id: int, message_id: int) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "DELETE FROM messages WHERE chat_id = ? AND message_id = ?",
+            (chat_id, message_id),
+        )
+        await db.commit()
+
+
+# ------------------------- Отправка -------------------------
+
+async def send_edit_notification(
+    owner_user_id: int,
+    sender_id: int | None,
+    sender_name: str | None,
+    sender_username: str | None,
+    old_text: str | None,
+    new_text: str,
+) -> None:
+    sender = format_sender(sender_id, sender_name, sender_username)
+    old_block = (
+        "<i>старый текст не найден в БД</i>"
+        if old_text is None else escape(old_text)
+    )
+    body = (
+        f"{sender} изменил(а) сообщение:\n\n"
+        f"Old:\n"
+        f"<blockquote>{old_block} ”</blockquote>\n\n"
+        f"New:\n"
+        f"<blockquote>{escape(new_text)} ”</blockquote>"
+    )
     try:
-        await bot.send_message(ADMIN_ID, text)
-        if photo_path and photo_path.exists():
-            # Отправляем документом — без сжатия, открывается полностью
-            await bot.send_document(
-                ADMIN_ID,
-                FSInputFile(photo_path),
-                caption="📷 Одноразовое фото сохранено",
-            )
+        await bot.send_message(owner_user_id, body, parse_mode=ParseMode.HTML)
+        logging.info("[NOTIFY EDIT] -> %s", owner_user_id)
     except Exception as e:
-        logging.error("Не удалось отправить уведомление админу %s: %s", ADMIN_ID, e)
+        logging.error("Не удалось отправить EDIT %s: %s", owner_user_id, e)
 
+
+async def send_delete_notification(
+    owner_user_id: int,
+    sender_id: int | None,
+    sender_name: str | None,
+    sender_username: str | None,
+    deleted_text: str | None,
+) -> None:
+    sender = format_sender(sender_id, sender_name, sender_username)
+    text_block = (
+        "<i>текст удалённого сообщения не найден в БД</i>"
+        if deleted_text is None else escape(deleted_text)
+    )
+    body = (
+        f"{sender} удалил(а) сообщение:\n\n"
+        f"<blockquote>{text_block} ”</blockquote>"
+    )
+    try:
+        await bot.send_message(owner_user_id, body, parse_mode=ParseMode.HTML)
+        logging.info("[NOTIFY DEL] -> %s", owner_user_id)
+    except Exception as e:
+        logging.error("Не удалось отправить DEL %s: %s", owner_user_id, e)
+
+
+def resolve_owner(conn_id: str | None, chat_id: int | None = None) -> int:
+    if conn_id and conn_id in business_owners:
+        return business_owners[conn_id]
+    if chat_id is not None and chat_id in chat_owners:
+        return chat_owners[chat_id]
+    return ADMIN_ID
+
+
+# ------------------------- Хендлеры -------------------------
 
 @dp.message(CommandStart())
 async def handle_start(message: Message) -> None:
+    user = message.from_user
+    if not user:
+        return
+    started_users.add(user.id)
+    await db_save_started(user.id, user.username, user.full_name)
     await message.answer(
-        "Бот запущен.\n"
-        "Присылаю сюда удалённые и изменённые сообщения, а также одноразовые фото."
+        "✅ Бот активен. Уведомления об удалённых/изменённых сообщениях "
+        "в вашем бизнес-чате будут приходить сюда."
     )
 
 
 @dp.business_connection()
 async def on_business_connection(connection: BusinessConnection) -> None:
+    owner = connection.user.id
+    business_owners[connection.id] = owner
+    await db_save_owner(connection.id, owner, connection.is_enabled)
     logging.info(
-        "BUSINESS CONNECTION: id=%s | user_id=%s | is_enabled=%s",
-        connection.id,
-        connection.user.id,
-        connection.is_enabled,
+        "BUSINESS CONNECTION: id=%s owner=%s enabled=%s",
+        connection.id, owner, connection.is_enabled,
     )
 
 
-# ---------- СОХРАНЕНИЕ ТЕКСТА ----------
+@dp.business_message()
+async def on_business_message(message: Message) -> None:
+    """Ловит ВСЕ типы сообщений из бизнес-чата и сохраняет в SQLite."""
+    conn_id = getattr(message, "business_connection_id", None)
+    owner = resolve_owner(conn_id, message.chat.id)
+    chat_owners[message.chat.id] = owner
 
-@dp.message(F.text)
-@dp.business_message(F.text)
-async def save_text_message(message: Message) -> None:
-    if not message.text:
-        return
-    user_info = format_user(message)
-    key = (message.chat.id, message.message_id)
-    messages_cache[key] = (message.text, user_info)
+    ctype = content_type_of(message)
+    text = extract_text(message)
+    user = message.from_user
+    sender_id = user.id if user else None
+    sender_username = user.username if user else None
+    sender_name = user.full_name if user else None
 
-    if len(messages_cache) > 5000:
-        oldest_key = next(iter(messages_cache))
-        messages_cache.pop(oldest_key, None)
-
+    await db_save_message(
+        owner_user_id=owner,
+        connection_id=conn_id,
+        chat_id=message.chat.id,
+        message_id=message.message_id,
+        sender_id=sender_id,
+        sender_username=sender_username,
+        sender_name=sender_name,
+        content_type=ctype,
+        text=text,
+    )
     logging.info(
-        "[ТЕКСТ] Чат %s | %s | msg_id=%s: %s",
-        message.chat.id,
-        user_info,
-        message.message_id,
-        message.text,
+        "[BIZ NEW] owner=%s chat=%s msg=%s type=%s text=%r",
+        owner, message.chat.id, message.message_id, ctype, text,
     )
 
 
-# ---------- ОДНОРАЗОВОЕ ФОТО (И ОБЫЧНОЕ ТОЖЕ) ----------
+@dp.edited_business_message()
+async def on_edited_business_message(message: Message) -> None:
+    conn_id = getattr(message, "business_connection_id", None)
+    owner = resolve_owner(conn_id, message.chat.id)
 
-@dp.message(F.photo)
-@dp.business_message(F.photo)
-async def save_photo_message(message: Message, bot: Bot) -> None:
-    if not message.photo:
-        return
+    new_text = extract_text(message)
+    old_row = await db_get_message(message.chat.id, message.message_id)
+    old_text = old_row["text"] if old_row else None
 
-    user_info = format_user(message)
-    photo = message.photo[-1]  # максимальное качество
-    file_id = photo.file_id
-    file_unique = photo.file_unique_id
-    caption = message.caption or "(без подписи)"
+    if old_row is None:
+        user = message.from_user
+        await db_save_message(
+            owner_user_id=owner,
+            connection_id=conn_id,
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            sender_id=user.id if user else None,
+            sender_username=user.username if user else None,
+            sender_name=user.full_name if user else None,
+            content_type=content_type_of(message),
+            text=new_text,
+        )
+    await db_update_on_edit(message.chat.id, message.message_id, old_text, new_text)
 
-    # Скачиваем СРАЗУ — file_id у business/view-once может истечь
-    filename = f"{message.chat.id}_{message.message_id}_{file_unique}.jpg"
-    path = PHOTOS_DIR / filename
-    saved = False
-    try:
-        file = await bot.get_file(file_id)
-        await bot.download_file(file.file_path, destination=path)
-        saved = True
-        logging.info("Фото скачано: %s", path)
-    except Exception as e:
-        logging.error("Не удалось скачать фото %s: %s", file_id, e)
-
-    # Сохраняем в кэш, чтобы при удалении было понятно, что это фото
-    key = (message.chat.id, message.message_id)
-    messages_cache[key] = (f"[ФОТО] {message.caption or ''}".strip(), user_info)
-
+    user = message.from_user
     logging.info(
-        "[ФОТО] Чат %s | %s | msg_id=%s | saved=%s",
-        message.chat.id,
-        user_info,
-        message.message_id,
-        saved,
+        "[BIZ EDIT] owner=%s chat=%s msg=%s old=%r new=%r",
+        owner, message.chat.id, message.message_id, old_text, new_text,
+    )
+    await send_edit_notification(
+        owner_user_id=owner,
+        sender_id=user.id if user else None,
+        sender_name=user.full_name if user else None,
+        sender_username=user.username if user else None,
+        old_text=old_text,
+        new_text=new_text,
     )
 
-    await notify_admin(
-        bot,
-        f"📷 Получено фото\n"
-        f"Чат: {message.chat.id}\n"
-        f"От: {user_info}\n"
-        f"msg_id: {message.message_id}\n"
-        f"Подпись: {caption}\n"
-        f"Скачано: {'да' if saved else 'НЕТ'}",
-        photo_path=path if saved else None,
-    )
-
-
-# ---------- РЕДАКТИРОВАНИЕ ----------
-
-@dp.edited_message(F.text)
-@dp.edited_business_message(F.text)
-async def on_edited_text(message: Message, bot: Bot) -> None:
-    user_info = format_user(message)
-    key = (message.chat.id, message.message_id)
-    old = messages_cache.get(key)
-    old_text = old[0] if old else "(не было в кэше)"
-
-    messages_cache[key] = (message.text or "", user_info)
-
-    logging.warning(
-        "РЕДАКТИРОВАНО в чате %s | %s | msg_id=%s | было: %s | стало: %s",
-        message.chat.id,
-        user_info,
-        message.message_id,
-        old_text,
-        message.text,
-    )
-
-    await notify_admin(
-        bot,
-        f"✏️ Сообщение отредактировано\n"
-        f"Чат: {message.chat.id}\n"
-        f"От: {user_info}\n"
-        f"msg_id: {message.message_id}\n"
-        f"Было: {old_text}\n"
-        f"Стало: {message.text}",
-    )
-
-
-# ---------- УДАЛЕНИЕ ----------
 
 @dp.deleted_business_messages()
-async def on_deleted_business_messages(
-    business_deleted: BusinessMessagesDeleted,
-    bot: Bot,
-) -> None:
-    logging.info(
-        "Удаление: чат=%s | ids=%s",
-        business_deleted.chat.id,
-        business_deleted.message_ids,
-    )
+async def on_deleted_business_messages(business_deleted: BusinessMessagesDeleted) -> None:
+    conn_id = getattr(business_deleted, "business_connection_id", None)
+    owner = resolve_owner(conn_id, business_deleted.chat.id)
 
-    lines = [f"🗑 Удалено сообщение в чате {business_deleted.chat.id}:"]
     for msg_id in business_deleted.message_ids:
-        key = (business_deleted.chat.id, msg_id)
-        cached = messages_cache.pop(key, None)
-        if cached:
-            text, user_info = cached
-            lines.append(f"• {user_info} | msg_id={msg_id}\n  {text}")
-            logging.warning(
-                "УДАЛЕНО в чате %s | %s | msg_id=%s: %s",
-                business_deleted.chat.id,
-                user_info,
-                msg_id,
-                text,
+        row = await db_get_message(business_deleted.chat.id, msg_id)
+        logging.info(
+            "[BIZ DEL] owner=%s chat=%s msg=%s found=%s",
+            owner, business_deleted.chat.id, msg_id, bool(row),
+        )
+
+        if row:
+            await send_delete_notification(
+                owner_user_id=owner,
+                sender_id=row.get("sender_id"),
+                sender_name=row.get("sender_name"),
+                sender_username=row.get("sender_username"),
+                deleted_text=row.get("text"),
             )
+            await db_delete_message(business_deleted.chat.id, msg_id)
         else:
-            lines.append(f"• msg_id={msg_id} (текста не было в кэше)")
-            logging.warning(
-                "УДАЛЕНО в чате %s | msg_id=%s (не было в кэше)",
-                business_deleted.chat.id,
-                msg_id,
+            await send_delete_notification(
+                owner_user_id=owner,
+                sender_id=None,
+                sender_name=None,
+                sender_username=None,
+                deleted_text=None,
             )
 
-    await notify_admin(bot, "\n".join(lines))
 
+# ------------------------- MAIN -------------------------
 
 async def main() -> None:
-    if not TOKEN:
-        raise RuntimeError("BOT_TOKEN is not set")
-
-    bot = Bot(token=TOKEN)
-    logging.info("Запуск polling... ADMIN_ID=%s", ADMIN_ID)
-
-    allowed_updates = [
-        "message",
-        "edited_message",
-        "business_connection",
-        "business_message",
-        "edited_business_message",
-        "deleted_business_messages",
-    ]
-    await dp.start_polling(bot, allowed_updates=allowed_updates)
+    await init_db()
+    logging.info("Запуск polling...")
+    await dp.start_polling(
+        bot,
+        allowed_updates=[
+            "message",
+            "edited_message",
+            "business_connection",
+            "business_message",
+            "edited_business_message",
+            "deleted_business_messages",
+        ],
+    )
 
 
 if __name__ == "__main__":
