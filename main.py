@@ -32,10 +32,14 @@ SAVED_INDEX = Path(os.getenv("SAVED_INDEX", "saved_photos.json"))
 
 dp = Dispatcher()
 
+# Кэш текстовых сообщений для удаления/редактирования
 messages_cache: dict[tuple[int, int], tuple[str, str]] = {}
 
-# Связь: message_id сообщения, которое бот прислал вам -> путь к временному фото
+# pending_photos: message_id сообщения бота с фото -> локальный путь к файлу
 pending_photos: dict[int, str] = {}
+
+# Метаданные для pending_photos (чтобы при сохранении записать в индекс)
+pending_meta: dict[int, dict] = {}
 
 saved_photos: list[dict] = []
 
@@ -68,14 +72,14 @@ def format_user(msg: Message) -> str:
 
 
 async def notify_admin(bot: Bot, text: str, photo_path: Path | None = None) -> int | None:
-    """Отправляет админу уведомление и (если есть) фото. Возвращает message_id отправленного фото."""
+    """Отправляет админу текст и при наличии фото. Возвращает message_id фото."""
     try:
         await bot.send_message(ADMIN_ID, text)
         if photo_path and photo_path.exists():
             sent = await bot.send_document(
                 ADMIN_ID,
                 FSInputFile(photo_path),
-                caption="⬇️ Ответьте (Reply) на это сообщение любым текстом, чтобы сохранить фото.",
+                caption="↩️ Ответьте (Reply) на это фото любым сообщением — оно сохранится.",
             )
             return sent.message_id
     except Exception as e:
@@ -87,27 +91,31 @@ async def notify_admin(bot: Bot, text: str, photo_path: Path | None = None) -> i
 async def handle_start(message: Message) -> None:
     await message.answer(
         "Бот запущен.\n"
-        "— Удалённые и изменённые сообщения приходят сразу.\n"
-        "— Фото (включая одноразовые) приходят сюда временно.\n"
-        "— Чтобы сохранить фото навсегда, ответьте (Reply) на него любым текстом."
+        "• Удалённые и изменённые сообщения приходят автоматически.\n"
+        "• Фото (включая одноразовые) приходят сюда временно.\n"
+        "• Ответьте (Reply) на фото — оно сохранится навсегда."
     )
 
 
 @dp.message(Command("saved"))
-async def handle_saved_list(message: Message) -> None:
-    if message.from_user and message.from_user.id != ADMIN_ID:
+async def handle_saved(message: Message) -> None:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
         return
     if not saved_photos:
         await message.answer("Сохранённых фото пока нет.")
         return
-    await message.answer(f"Сохранено фото: {len(saved_photos)}")
+    await message.answer(f"Сохранено фото: {len(saved_photos)}. Последние 10:")
     for item in saved_photos[-10:]:
         p = Path(item["path"])
         if p.exists():
             await message.answer_document(
                 FSInputFile(p),
-                caption=f"msg_id={item['msg_id']} | чат={item['chat_id']}\n"
-                        f"от: {item['user']}\nподпись: {item['caption']}",
+                caption=(
+                    f"msg_id={item.get('msg_id')} | чат={item.get('chat_id')}\n"
+                    f"от: {item.get('user')}\n"
+                    f"подпись: {item.get('caption')}\n"
+                    f"сохранено: {item.get('saved_at')}"
+                ),
             )
 
 
@@ -189,11 +197,17 @@ async def on_any_business_message(message: Message, bot: Bot) -> None:
                 f"От: {user_info}\n"
                 f"msg_id: {message.message_id}\n"
                 f"Подпись: {caption}\n"
-                f"Ответьте (Reply) на фото ниже, чтобы сохранить.",
+                f"↩️ Ответьте (Reply) на фото, чтобы сохранить.",
                 photo_path=path,
             )
             if sent_id:
                 pending_photos[sent_id] = str(path)
+                pending_meta[sent_id] = {
+                    "chat_id": message.chat.id,
+                    "msg_id": message.message_id,
+                    "user": user_info,
+                    "caption": caption,
+                }
         return
 
     logging.info("Другое business_message: %s", message)
@@ -203,13 +217,16 @@ async def on_any_business_message(message: Message, bot: Bot) -> None:
 
 @dp.message(F.reply_to_message)
 async def handle_reply(message: Message, bot: Bot) -> None:
-    # Обрабатываем только ответы админа боту (не из бизнес-чата)
+    # Только от админа
     if not message.from_user or message.from_user.id != ADMIN_ID:
         return
+
     reply_id = message.reply_to_message.message_id
     temp_path_str = pending_photos.pop(reply_id, None)
+    meta = pending_meta.pop(reply_id, {})
+
     if not temp_path_str:
-        await message.answer("Это сообщение не привязано к временному фото (или уже сохранено).")
+        await message.answer("На это сообщение нет временного фото для сохранения.")
         return
 
     temp_path = Path(temp_path_str)
@@ -222,18 +239,19 @@ async def handle_reply(message: Message, bot: Bot) -> None:
     try:
         temp_path.rename(dest)
     except Exception as e:
-        logging.error("Ошибка перемещения файла: %s", e)
-        await message.answer(f"Не удалось сохранить файл: {e}")
+        logging.error("Ошибка перемещения: %s", e)
+        await message.answer(f"Не удалось сохранить: {e}")
         return
 
     saved_photos.append(
         {
             "path": str(dest),
-            "chat_id": None,
-            "msg_id": None,
-            "user": "сохранено вручную",
-            "caption": message.text or "",
+            "chat_id": meta.get("chat_id"),
+            "msg_id": meta.get("msg_id"),
+            "user": meta.get("user", "сохранено вручную"),
+            "caption": meta.get("caption", ""),
             "saved_at": timestamp,
+            "reply_text": message.text or "",
         }
     )
     save_index()
@@ -298,4 +316,4 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(main()) 
