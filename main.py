@@ -4,7 +4,11 @@ import os
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
-from aiogram.types import BusinessMessagesDeleted, Message
+from aiogram.types import (
+    BusinessConnection,
+    BusinessMessagesDeleted,
+    Message,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -33,6 +37,17 @@ async def handle_start(message: Message) -> None:
     await message.answer("Бот запущен и отслеживает сообщения.")
 
 
+# Логируем установку/отключение бизнес-соединения
+@dp.business_connection()
+async def on_business_connection(connection: BusinessConnection) -> None:
+    logging.info(
+        "BUSINESS CONNECTION: id=%s | user_id=%s | is_enabled=%s",
+        connection.id,
+        connection.user.id,
+        connection.is_enabled,
+    )
+
+
 @dp.message(F.text)
 @dp.business_message(F.text)
 async def save_text_message(message: Message) -> None:
@@ -59,7 +74,16 @@ async def save_text_message(message: Message) -> None:
 
 
 @dp.deleted_business_messages()
-async def on_deleted_business_messages(business_deleted: BusinessMessagesDeleted) -> None:
+async def on_deleted_business_messages(
+    business_deleted: BusinessMessagesDeleted,
+) -> None:
+    logging.info(
+        "Получено событие удаления: business_connection_id=%s | chat_id=%s | message_ids=%s",
+        business_deleted.business_connection_id,
+        business_deleted.chat.id,
+        business_deleted.message_ids,
+    )
+
     for msg_id in business_deleted.message_ids:
         key = (business_deleted.chat.id, msg_id)
         cached = messages_cache.pop(key, None)
@@ -86,7 +110,19 @@ async def main() -> None:
 
     bot = Bot(token=TOKEN)
     logging.info("Запуск polling...")
-    await dp.start_polling(bot)
+
+    # Явно указываем все нужные типы обновлений,
+    # иначе Telegram не шлёт business-события (включая deleted_business_messages)
+    allowed_updates = [
+        "message",
+        "business_connection",
+        "business_message",
+        "edited_business_message",
+        "deleted_business_messages",
+    ]
+    logging.info("allowed_updates: %s", allowed_updates)
+
+    await dp.start_polling(bot, allowed_updates=allowed_updates)
 
 
 if __name__ == "__main__":
