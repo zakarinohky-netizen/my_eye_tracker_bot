@@ -5,18 +5,19 @@ import os
 import sqlite3
 from datetime import datetime, timezone
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher
 from aiogram.filters import CommandStart
 from aiogram.types import Message
 from telethon import TelegramClient, events
 
-# === НАСТРОЙКИ (подставь свои значения или задай через переменные окружения) ===
+# === НАСТРОЙКИ ===
 API_ID = int(os.environ.get("API_ID", "12345678"))
 API_HASH = os.environ.get("API_HASH", "0123456789abcdef0123456789abcdef")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "8186302179"))
 SESSION_NAME = os.environ.get("SESSION_NAME", "my_account_session")
 DB_PATH = os.environ.get("DB_PATH", "messages.db")
+HISTORY_LIMIT_PER_DIALOG = int(os.environ.get("HISTORY_LIMIT_PER_DIALOG", "50"))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -61,6 +62,27 @@ class MessageDatabase:
                 """
             )
 
+    def save_message_if_absent(
+        self,
+        chat_id: int,
+        message_id: int,
+        sender_id: int | None,
+        sender_username: str | None,
+        sender_name: str,
+        text: str,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT OR IGNORE INTO messages (
+                    chat_id, message_id, sender_id, sender_username, sender_name, text, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (chat_id, message_id, sender_id, sender_username, sender_name, text, now),
+            )
+
     def save_message(
         self,
         chat_id: int,
@@ -87,10 +109,19 @@ class MessageDatabase:
                 (chat_id, message_id, sender_id, sender_username, sender_name, text, now),
             )
 
-    def get_message(self, chat_id: int, message_id: int) -> sqlite3.Row | None:
+    def get_message(self, chat_id: int | None, message_id: int) -> sqlite3.Row | None:
+        if chat_id is not None:
+            cur = self.conn.execute(
+                "SELECT * FROM messages WHERE chat_id = ? AND message_id = ?",
+                (chat_id, message_id),
+            )
+            row = cur.fetchone()
+            if row:
+                return row
+
         cur = self.conn.execute(
-            "SELECT * FROM messages WHERE chat_id = ? AND message_id = ?",
-            (chat_id, message_id),
+            "SELECT * FROM messages WHERE message_id = ? ORDER BY created_at DESC LIMIT 1",
+            (message_id,),
         )
         return cur.fetchone()
 
@@ -124,7 +155,7 @@ class MessageDatabase:
                         sender_name = COALESCE(?, sender_name)
                     WHERE chat_id = ? AND message_id = ?
                     """,
-                    (new_text, sender_id, sender_username, sender_name, chat_id, message_id),
+                    (new_text, sender_id, sender_username, sender_name, existing["chat_id"], message_id),
                 )
             else:
                 self.save_message(
@@ -136,13 +167,13 @@ class MessageDatabase:
                     text=new_text,
                 )
 
-    def delete_message(self, chat_id: int, message_id: int) -> sqlite3.Row | None:
+    def pop_deleted_message(self, chat_id: int | None, message_id: int) -> sqlite3.Row | None:
         row = self.get_message(chat_id, message_id)
         if row:
             with self.conn:
                 self.conn.execute(
                     "DELETE FROM messages WHERE chat_id = ? AND message_id = ?",
-                    (chat_id, message_id),
+                    (row["chat_id"], message_id),
                 )
         return row
 
@@ -158,18 +189,71 @@ def format_sender_header(username: str | None, name: str | None, sender_id: int 
 
 
 def extract_message_text(msg) -> str:
-    if msg.raw_text:
+    if getattr(msg, "raw_text", None):
         return msg.raw_text
+    if getattr(msg, "message", None):
+        return msg.message
     if getattr(msg, "media", None):
         return f"[{msg.media.__class__.__name__}]"
     return "[Пустое сообщение]"
+
+
+def extract_entity_name(entity) -> tuple[int | None, str | None, str]:
+    if not entity:
+        return None, None, "Неизвестно"
+    ent_id = getattr(entity, "id", None)
+    username = getattr(entity, "username", None)
+    first_name = getattr(entity, "first_name", "") or ""
+    last_name = getattr(entity, "last_name", "") or ""
+    name = f"{first_name} {last_name}".strip() or getattr(entity, "title", None) or "Неизвестно"
+    return ent_id, username, name
 
 
 async def notify_admin(bot: Bot, text: str) -> None:
     try:
         await bot.send_message(chat_id=ADMIN_ID, text=text, parse_mode="HTML")
     except Exception as exc:
-        logger.error("Не удалось отправить уведомление админу %s: %s", ADMIN_ID, exc)
+        logger.error("Ошибка отправки уведомления админу %s: %s", ADMIN_ID, exc)
+
+
+async def warmup_history(client: TelegramClient, db: MessageDatabase, limit: int) -> None:
+    """Загружает последние сообщения из диалогов, чтобы они были в БД до удаления/правки."""
+    if limit <= 0:
+        return
+    loaded = 0
+    async for dialog in client.iter_dialogs(limit=30):
+        chat_id = dialog.id
+        if chat_id is None:
+            continue
+        try:
+            async for msg in client.iter_messages(dialog.entity, limit=limit):
+                sender = await msg.get_sender()
+                s_id, s_uname, s_name = extract_entity_name(sender)
+                db.save_message_if_absent(
+                    chat_id=chat_id,
+                    message_id=msg.id,
+                    sender_id=s_id,
+                    sender_username=s_uname,
+                    sender_name=s_name,
+                    text=extract_message_text(msg),
+                )
+                loaded += 1
+        except Exception as exc:
+            logger.warning("Не удалось прогреть историю чата %s: %s", chat_id, exc)
+    logger.info("Прогрев истории завершён, обработано записей: %s", loaded)
+
+
+async def run_bot_polling(bot: Bot, dp: Dispatcher) -> None:
+    while True:
+        try:
+            logger.info("Запуск polling бота...")
+            await dp.start_polling(bot, handle_signals=False)
+            break
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error("Сбой polling бота: %s. Повтор через 5 сек...", exc)
+            await asyncio.sleep(5)
 
 
 async def main() -> None:
@@ -181,11 +265,12 @@ async def main() -> None:
     @dp.message(CommandStart())
     async def cmd_start(message: Message) -> None:
         user = message.from_user
+        uid = user.id if user else None
         uname = f"@{user.username}" if user and user.username else "без username"
-        uid = user.id if user else "unknown"
         full_name = html.escape(user.full_name if user else "Пользователь")
+        logger.info("Получен /start от user_id=%s (%s)", uid, uname)
 
-        if user and user.id == ADMIN_ID:
+        if uid == ADMIN_ID:
             await message.answer(
                 "Мониторинг активен. Уведомления об изменениях и удалениях приходят сюда."
             )
@@ -200,36 +285,21 @@ async def main() -> None:
                 f"🔔 Нажали <b>/start</b>: {full_name} ({uname}) [<code>{uid}</code>]",
             )
 
-    @dp.message(F.from_user.id == ADMIN_ID)
-    async def admin_other_messages(message: Message) -> None:
-        await message.answer("Бот активен и ждёт события от твоего аккаунта.")
-
     @client.on(events.NewMessage(incoming=True))
     async def on_new_message(event: events.NewMessage.Event) -> None:
         msg = event.message
         chat_id = event.chat_id
         if chat_id is None:
             return
-
         sender = await event.get_sender()
-        sender_id = getattr(sender, "id", None)
-        sender_username = getattr(sender, "username", None)
-        first_name = getattr(sender, "first_name", "") or ""
-        last_name = getattr(sender, "last_name", "") or ""
-        sender_name = (
-            f"{first_name} {last_name}".strip()
-            or getattr(sender, "title", None)
-            or "Неизвестно"
-        )
-        text = extract_message_text(msg)
-
+        s_id, s_uname, s_name = extract_entity_name(sender)
         db.save_message(
             chat_id=chat_id,
             message_id=msg.id,
-            sender_id=sender_id,
-            sender_username=sender_username,
-            sender_name=sender_name,
-            text=text,
+            sender_id=s_id,
+            sender_username=s_uname,
+            sender_name=s_name,
+            text=extract_message_text(msg),
         )
 
     @client.on(events.MessageEdited(incoming=True))
@@ -240,29 +310,18 @@ async def main() -> None:
             return
 
         sender = await event.get_sender()
-        sender_id = getattr(sender, "id", None)
-        sender_username = getattr(sender, "username", None)
-        first_name = getattr(sender, "first_name", "") or ""
-        last_name = getattr(sender, "last_name", "") or ""
-        sender_name = (
-            f"{first_name} {last_name}".strip()
-            or getattr(sender, "title", None)
-            or "Неизвестно"
-        )
-
+        s_id, s_uname, s_name = extract_entity_name(sender)
         new_text = extract_message_text(msg)
         old_row = db.get_message(chat_id, msg.id)
 
         if old_row:
             old_text = old_row["text"] or ""
-            eff_sender_id = old_row["sender_id"] or sender_id
-            eff_username = old_row["sender_username"] or sender_username
-            eff_name = old_row["sender_name"] or sender_name
+            eff_id = old_row["sender_id"] or s_id
+            eff_uname = old_row["sender_username"] or s_uname
+            eff_name = old_row["sender_name"] or s_name
         else:
             old_text = "[Исходный текст не найден в базе]"
-            eff_sender_id = sender_id
-            eff_username = sender_username
-            eff_name = sender_name
+            eff_id, eff_uname, eff_name = s_id, s_uname, s_name
 
         if old_text == new_text:
             return
@@ -272,21 +331,18 @@ async def main() -> None:
             message_id=msg.id,
             old_text=old_text,
             new_text=new_text,
-            sender_id=eff_sender_id,
-            sender_username=eff_username,
+            sender_id=eff_id,
+            sender_username=eff_uname,
             sender_name=eff_name,
         )
 
-        header = format_sender_header(eff_username, eff_name, eff_sender_id)
-        safe_old = html.escape(old_text)
-        safe_new = html.escape(new_text)
-
+        header = format_sender_header(eff_uname, eff_name, eff_id)
         notification = (
             f"{header} изменил(а) сообщение:\n\n"
             f"<b>Old:</b>\n"
-            f"<code>| {safe_old} ”</code>\n\n"
+            f"<code>| {html.escape(old_text)} ”</code>\n\n"
             f"<b>New:</b>\n"
-            f"<code>| {safe_new} ”</code>"
+            f"<code>| {html.escape(new_text)} ”</code>"
         )
         await notify_admin(bot, notification)
 
@@ -294,44 +350,41 @@ async def main() -> None:
     async def on_message_deleted(event: events.MessageDeleted.Event) -> None:
         chat_id = event.chat_id
         for msg_id in event.deleted_ids:
-            if chat_id is not None:
-                deleted_row = db.delete_message(chat_id, msg_id)
-            else:
-                cur = db.conn.execute(
-                    "SELECT * FROM messages WHERE message_id = ? ORDER BY created_at DESC LIMIT 1",
-                    (msg_id,),
+            deleted_row = db.pop_deleted_message(chat_id, msg_id)
+            if deleted_row:
+                header = format_sender_header(
+                    deleted_row["sender_username"],
+                    deleted_row["sender_name"],
+                    deleted_row["sender_id"],
                 )
-                deleted_row = cur.fetchone()
-                if deleted_row:
-                    with db.conn:
-                        db.conn.execute(
-                            "DELETE FROM messages WHERE chat_id = ? AND message_id = ?",
-                            (deleted_row["chat_id"], msg_id),
-                        )
-
-            if not deleted_row:
-                continue
-
-            header = format_sender_header(
-                deleted_row["sender_username"],
-                deleted_row["sender_name"],
-                deleted_row["sender_id"],
-            )
-            safe_text = html.escape(deleted_row["text"] or "")
-
-            notification = (
-                f"{header} удалил(а) сообщение:\n\n"
-                f"<code>| {safe_text} ”</code>"
-            )
+                text_out = deleted_row["text"] or ""
+                notification = (
+                    f"{header} удалил(а) сообщение:\n\n"
+                    f"<code>| {html.escape(text_out)} ”</code>"
+                )
+            else:
+                chat_label = chat_id if chat_id is not None else "unknown"
+                notification = (
+                    f"🗑 Удалено сообщение в чате <code>{chat_label}</code>:\n"
+                    f"• <code>msg_id={msg_id}</code> (текста не было в базе)"
+                )
             await notify_admin(bot, notification)
 
+    bot_task: asyncio.Task | None = None
     try:
+        bot_info = await bot.get_me()
+        logger.info("Бот авторизован: @%s (id=%s)", bot_info.username, bot_info.id)
+        bot_task = asyncio.create_task(run_bot_polling(bot, dp))
+
         await client.start()
         logger.info("Telethon-клиент запущен.")
-        polling_task = asyncio.create_task(dp.start_polling(bot))
-        client_task = asyncio.create_task(client.run_until_disconnected())
-        await asyncio.gather(polling_task, client_task)
+        await warmup_history(client, db, HISTORY_LIMIT_PER_DIALOG)
+        await client.run_until_disconnected()
     finally:
+        if bot_task:
+            bot_task.cancel()
+            await asyncio.gather(bot_task, return_exceptions=True)
+        await dp.stop_polling()
         db.close()
         await bot.session.close()
 
