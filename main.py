@@ -1,451 +1,433 @@
+"""
+Telegram-бот на aiogram 3.x.
+
+Функции:
+1. Роли и изоляция:
+   - ADMIN_ID задаётся в .env; только он получает все уведомления.
+   - /start: пользователю — нейтральный ответ, админу — уведомление.
+   - Данные каждого пользователя хранятся отдельно (по user_id/chat_id) в SQLite.
+
+2. Логирование сообщений:
+   - Каждое входящее сообщение сохраняется в БД (message_id, chat_id, user_id,
+     username, full_name, тип контента, текст/подпись, время).
+   - Админу отправляется уведомление с данными отправителя и текстом.
+
+3. Редактирование:
+   - По (chat_id, message_id) ищется старая запись.
+   - Админу уведомление: кто, когда, Было/Стало + diff (difflib).
+   - В БД обновляется текст, пишется история правок.
+   - Если старой записи нет — уведомляем с пометкой "старый текст не найден".
+
+Запуск:
+    pip install -r requirements.txt
+    python main.py
+"""
+
 import asyncio
-import json
+import difflib
+import html
 import logging
 import os
-from datetime import datetime
-from pathlib import Path
+from datetime import datetime, timezone
 
-from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command, CommandStart
-from aiogram.types import (
-    BusinessConnection,
-    BusinessMessagesDeleted,
-    FSInputFile,
-    Message,
-)
+import aiosqlite
+from aiogram import Bot, Dispatcher
+from aiogram.enums import ParseMode
+from aiogram.filters import CommandStart
+from aiogram.types import Message
+from dotenv import load_dotenv
+
+# ------------------------- Конфигурация -------------------------
+
+load_dotenv()
+
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+DB_PATH = os.getenv("DB_PATH", "bot.db")
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN не задан в .env")
+if not ADMIN_ID:
+    raise RuntimeError("ADMIN_ID не задан в .env")
 
 logging.basicConfig(
-    level=logging.INFO,
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 
-TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "8186302179"))
-
-TEMP_DIR = Path(os.getenv("PHOTOS_DIR", "photos"))
-TEMP_DIR.mkdir(parents=True, exist_ok=True)
-
-SAVED_DIR = Path(os.getenv("SAVED_PHOTOS_DIR", "saved_photos"))
-SAVED_DIR.mkdir(parents=True, exist_ok=True)
-
-STATE_FILE = Path(os.getenv("STATE_FILE", "state.json"))
-
 dp = Dispatcher()
 
-# Все, кто нажимал /start
-started_users: set[int] = set()
 
-# business_connection_id -> owner user_id (владелец бизнес-аккаунта)
-business_owners: dict[str, int] = {}
+# ------------------------- Утилиты -------------------------
 
-# business_connection_id -> recipient user_id (кому слать уведомления)
-conn_recipients: dict[str, int] = {}
-
-# owner_user_id -> recipient user_id (если владелец нажал /start с другого аккаунта)
-owner_recipient: dict[int, int] = {}
-
-# chat_id -> recipient user_id
-chat_recipients: dict[int, int] = {}
-
-# chat_id -> owner business user_id (для контекста)
-chat_owner: dict[int, int] = {}
-
-# Кэш сообщений
-messages_cache: dict[tuple[int, int], dict] = {}
-
-pending_photos: dict[tuple[int, int], str] = {}
-pending_meta: dict[tuple[int, int], dict] = {}
-saved_photos: list[dict] = []
+def escape(s: str | None) -> str:
+    """Экранирование HTML для parse_mode=HTML."""
+    return html.escape(s or "", quote=False)
 
 
-def load_state() -> None:
-    global started_users, business_owners, conn_recipients, owner_recipient
-    global chat_recipients, chat_owner, saved_photos
-    if not STATE_FILE.exists():
-        return
-    try:
-        with STATE_FILE.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-        started_users = set(int(x) for x in data.get("started_users", []))
-        business_owners = {k: int(v) for k, v in data.get("business_owners", {}).items()}
-        conn_recipients = {k: int(v) for k, v in data.get("conn_recipients", {}).items()}
-        owner_recipient = {int(k): int(v) for k, v in data.get("owner_recipient", {}).items()}
-        chat_recipients = {int(k): int(v) for k, v in data.get("chat_recipients", {}).items()}
-        chat_owner = {int(k): int(v) for k, v in data.get("chat_owner", {}).items()}
-        saved_photos = data.get("saved_photos", [])
-        logging.info(
-            "State: started=%s conns=%s recipients=%s chats=%s",
-            len(started_users), len(business_owners), len(conn_recipients), len(chat_recipients)
-        )
-    except Exception as e:
-        logging.error("Ошибка чтения state.json: %s", e)
+def now_iso() -> str:
+    """Текущее время в ISO 8601 (UTC)."""
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def save_state() -> None:
-    try:
-        with STATE_FILE.open("w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "started_users": list(started_users),
-                    "business_owners": business_owners,
-                    "conn_recipients": conn_recipients,
-                    "owner_recipient": {str(k): v for k, v in owner_recipient.items()},
-                    "chat_recipients": {str(k): v for k, v in chat_recipients.items()},
-                    "chat_owner": {str(k): v for k, v in chat_owner.items()},
-                    "saved_photos": saved_photos,
-                },
-                f,
-                ensure_ascii=False,
-                indent=2,
-            )
-    except Exception as e:
-        logging.error("Ошибка записи state.json: %s", e)
+def content_type_of(message: Message) -> str:
+    """Определяет тип контента сообщения для хранения в БД."""
+    if message.text is not None:
+        return "text"
+    if message.photo:
+        return "photo"
+    if message.sticker:
+        return "sticker"
+    if message.video:
+        return "video"
+    if message.video_note:
+        return "video_note"
+    if message.voice:
+        return "voice"
+    if message.audio:
+        return "audio"
+    if message.document:
+        return "document"
+    if message.animation:
+        return "animation"
+    if message.location:
+        return "location"
+    if message.contact:
+        return "contact"
+    return "other"
 
 
-def escape_html(s: str | None) -> str:
-    if not s:
-        return ""
-    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+def extract_text(message: Message) -> str:
+    """Текст для хранения: text или caption, либо плейсхолдер по типу контента."""
+    if message.text:
+        return message.text
+    if message.caption:
+        return message.caption
 
-
-def format_user_html(msg: Message) -> str:
-    if not msg.from_user:
-        return "Неизвестный пользователь"
-    name = escape_html(msg.from_user.full_name)
-    uid = msg.from_user.id
-    username = msg.from_user.username
-    if username:
-        return f"{name} (@{escape_html(username)}) [{uid}]"
-    return f"{name} [{uid}]"
-
-
-def format_user_from_cache(info: dict) -> str:
-    name = escape_html(info.get("name") or "Неизвестный пользователь")
-    username = info.get("username")
-    uid = info.get("user_id")
-    if username:
-        return f"{name} (@{escape_html(username)}) [{uid}]"
-    return f"{name} [{uid}]"
-
-
-def resolve_recipient(conn_id: str | None, chat_id: int | None = None, owner_id: int | None = None) -> int:
-    """
-    Кому отправлять уведомление:
-    1. Если у connection_id уже есть получатель — ему.
-    2. Если владелец бизнес-аккаунта нажал /start с другого аккаунта — получателю владельца.
-    3. Если владелец сам в started_users — ему.
-    4. Если chat_id привязан — его получателю.
-    5. Fallback ADMIN_ID.
-    """
-    if conn_id and conn_id in conn_recipients:
-        return conn_recipients[conn_id]
-    if owner_id is not None:
-        if owner_id in owner_recipient:
-            return owner_recipient[owner_id]
-        if owner_id in started_users:
-            return owner_id
-    if conn_id and conn_id in business_owners:
-        owner = business_owners[conn_id]
-        if owner in owner_recipient:
-            return owner_recipient[owner]
-        if owner in started_users:
-            return owner
-    if chat_id is not None and chat_id in chat_recipients:
-        return chat_recipients[chat_id]
-    return ADMIN_ID
-
-
-def build_cache_entry(message: Message, photo_path: str | None = None) -> dict:
-    fu = message.from_user
-    return {
-        "text": message.text or message.caption or "",
-        "name": fu.full_name if fu else "Неизвестный пользователь",
-        "username": fu.username if fu else None,
-        "user_id": fu.id if fu else 0,
-        "photo": photo_path,
-        "view_once": bool(getattr(message, "has_media_spoiler", False)),
-        "content_type": message.content_type,
+    ctype = content_type_of(message)
+    placeholders = {
+        "photo": "[ФОТО]",
+        "sticker": f"[СТИКЕР {message.sticker.emoji or ''}]".strip() if message.sticker else "[СТИКЕР]",
+        "video": "[ВИДЕО]",
+        "video_note": "[КРУЖОК]",
+        "voice": "[ГОЛОСОВОЕ]",
+        "audio": "[АУДИО]",
+        "document": f"[ФАЙЛ {message.document.file_name or ''}]".strip() if message.document else "[ФАЙЛ]",
+        "animation": "[GIF]",
+        "location": "[ГЕОЛОКАЦИЯ]",
+        "contact": "[КОНТАКТ]",
     }
+    return placeholders.get(ctype, f"[{ctype.upper()}]")
 
 
-async def send_photo_notice(bot: Bot, user_id: int, text: str, photo: Path) -> int | None:
-    try:
-        sent = await bot.send_document(
-            user_id,
-            FSInputFile(photo),
-            caption=text,
-            parse_mode="HTML",
+def format_user_link(user_id: int, full_name: str, username: str | None) -> str:
+    """Форматирует отправителя: Имя (@username) [id] с HTML-экранированием."""
+    name = escape(full_name or "Неизвестный")
+    if username:
+        return f"{name} (@{escape(username)}) [{user_id}]"
+    return f"{name} [{user_id}]"
+
+
+def make_diff_html(old: str, new: str) -> str:
+    """
+    Наглядный diff в HTML.
+    <s>удалено</s>, <u>добавлено</u>.
+    """
+    old_words = old.split()
+    new_words = new.split()
+    sm = difflib.SequenceMatcher(None, old_words, new_words)
+
+    parts: list[str] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            parts.append(escape(" ".join(old_words[i1:i2])))
+        elif tag == "delete":
+            parts.append(f"<s>{escape(' '.join(old_words[i1:i2]))}</s>")
+        elif tag == "insert":
+            parts.append(f"<u>{escape(' '.join(new_words[j1:j2]))}</u>")
+        elif tag == "replace":
+            parts.append(f"<s>{escape(' '.join(old_words[i1:i2]))}</s>")
+            parts.append(f"<u>{escape(' '.join(new_words[j1:j2]))}</u>")
+    return " ".join(p for p in parts if p).strip() or "(пусто)"
+
+
+# ------------------------- База данных -------------------------
+
+CREATE_MESSAGES_SQL = """
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    username TEXT,
+    full_name TEXT,
+    content_type TEXT NOT NULL,
+    text TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    edit_count INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(chat_id, message_id)
+);
+"""
+
+CREATE_HISTORY_SQL = """
+CREATE TABLE IF NOT EXISTS message_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    username TEXT,
+    full_name TEXT,
+    old_text TEXT,
+    new_text TEXT,
+    edited_at TEXT NOT NULL
+);
+"""
+
+
+async def init_db(db_path: str) -> None:
+    """Создаёт таблицы, если их нет."""
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(CREATE_MESSAGES_SQL)
+        await db.execute(CREATE_HISTORY_SQL)
+        await db.commit()
+    logging.info("База данных инициализирована: %s", db_path)
+
+
+async def save_message(
+    db_path: str,
+    chat_id: int,
+    message_id: int,
+    user_id: int,
+    username: str | None,
+    full_name: str | None,
+    content_type: str,
+    text: str,
+) -> None:
+    """Сохраняет новое сообщение в БД."""
+    ts = now_iso()
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            """
+            INSERT INTO messages
+                (chat_id, message_id, user_id, username, full_name, content_type,
+                 text, created_at, updated_at, edit_count)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            ON CONFLICT(chat_id, message_id) DO UPDATE SET
+                text = excluded.text,
+                updated_at = excluded.updated_at
+            """,
+            (chat_id, message_id, user_id, username, full_name, content_type, text, ts, ts),
         )
-        return sent.message_id
-    except Exception as e:
-        logging.error("Ошибка отправки фото %s: %s", user_id, e)
-        return None
+        await db.commit()
 
 
-async def notify_user(bot: Bot, user_id: int, text: str, photo: Path | None = None) -> int | None:
-    try:
-        if photo and photo.exists():
-            return await send_photo_notice(bot, user_id, text, photo)
-        await bot.send_message(user_id, text, parse_mode="HTML")
-    except Exception as e:
-        logging.error("Не удалось отправить %s: %s", user_id, e)
-    return None
+async def get_message(db_path: str, chat_id: int, message_id: int) -> dict | None:
+    """Возвращает сохранённое сообщение по (chat_id, message_id) или None."""
+    async with aiosqlite.connect(db_path) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM messages WHERE chat_id = ? AND message_id = ?",
+            (chat_id, message_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+            return dict(row) if row else None
 
+
+async def update_message_on_edit(
+    db_path: str,
+    chat_id: int,
+    message_id: int,
+    user_id: int,
+    username: str | None,
+    full_name: str | None,
+    old_text: str | None,
+    new_text: str,
+) -> None:
+    """Обновляет текст сообщения, увеличивает edit_count, пишет историю правок."""
+    ts = now_iso()
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            """
+            UPDATE messages
+               SET text = ?, updated_at = ?, edit_count = edit_count + 1
+             WHERE chat_id = ? AND message_id = ?
+            """,
+            (new_text, ts, chat_id, message_id),
+        )
+        await db.execute(
+            """
+            INSERT INTO message_history
+                (chat_id, message_id, user_id, username, full_name,
+                 old_text, new_text, edited_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (chat_id, message_id, user_id, username, full_name, old_text, new_text, ts),
+        )
+        await db.commit()
+
+
+# ------------------------- Хендлеры -------------------------
 
 @dp.message(CommandStart())
-async def handle_start(message: Message) -> None:
-    if not message.from_user:
+async def handle_start(message: Message, bot: Bot) -> None:
+    """/start: пользователю — нейтрально, админу — уведомление."""
+    user = message.from_user
+    if not user:
         return
-    uid = message.from_user.id
-    started_users.add(uid)
 
-    # Если пользователь — владелец уже известных business_connections,
-    # привяжем его как получателя для его собственных соединений.
-    for conn_id, owner in business_owners.items():
-        if owner == uid:
-            conn_recipients[conn_id] = uid
-            owner_recipient[owner] = uid
+    await message.answer("Бот активен.")
 
-    save_state()
-    logging.info("/start от %s. Привязан к своим conns: %s", uid,
-                 [c for c, o in business_owners.items() if o == uid])
-    await message.answer(
-        "Бот запущен.\n"
-        "• Уведомления по вашему бизнес-аккаунту приходят сюда.\n"
-        "• Ответьте (Reply) на фото — сохранится навсегда.\n"
-        "• /saved — ваши сохранённые фото."
-    )
-
-
-@dp.message(Command("saved"))
-async def handle_saved(message: Message) -> None:
-    if not message.from_user:
-        return
-    uid = message.from_user.id
-    mine = [p for p in saved_photos if p.get("owner_id") == uid]
-    if not mine:
-        await message.answer("У вас пока нет сохранённых фото.")
-        return
-    for item in mine[-10:]:
-        p = Path(item["path"])
-        if p.exists():
-            await message.answer_document(
-                FSInputFile(p),
-                caption=f"msg_id={item.get('msg_id')} | чат={item.get('chat_id')}",
-            )
-
-
-@dp.business_connection()
-async def on_business_connection(connection: BusinessConnection) -> None:
-    owner = connection.user.id
-    business_owners[connection.id] = owner
-    # Если владелец нажимал /start сам — он получатель
-    if owner in started_users:
-        conn_recipients[connection.id] = owner
-    # Если владелец привязан через другой аккаунт — используем его
-    elif owner in owner_recipient:
-        conn_recipients[connection.id] = owner_recipient[owner]
-    save_state()
-    logging.info(
-        "BUSINESS CONNECTION: id=%s owner=%s enabled=%s recipient=%s",
-        connection.id, owner, connection.is_enabled,
-        conn_recipients.get(connection.id),
-    )
-
-
-# ---------- BUSINESS MESSAGE ----------
-
-@dp.business_message()
-async def on_any_business_message(message: Message, bot: Bot) -> None:
-    conn_id = getattr(message, "business_connection_id", None)
-    owner = business_owners.get(conn_id) if conn_id else None
-    recipient = resolve_recipient(conn_id, message.chat.id, owner)
-    chat_recipients[message.chat.id] = recipient
-    if owner:
-        chat_owner[message.chat.id] = owner
-    save_state()
-
-    photo_path_str = None
-    if message.photo:
-        photo = message.photo[-1]
-        unique = photo.file_unique_id
-        filename = f"{message.chat.id}_{message.message_id}_{unique}.jpg"
-        path = TEMP_DIR / filename
-        try:
-            file = await bot.get_file(photo.file_id)
-            await bot.download_file(file.file_path, destination=path)
-            photo_path_str = str(path)
-        except Exception as e:
-            logging.error("Ошибка скачивания фото: %s", e)
-
-    entry = build_cache_entry(message, photo_path_str)
-    messages_cache[(message.chat.id, message.message_id)] = entry
-    if len(messages_cache) > 5000:
-        oldest = next(iter(messages_cache))
-        messages_cache.pop(oldest, None)
-
-    if message.photo and photo_path_str:
-        path = Path(photo_path_str)
-        info = format_user_html(message)
-        caption = escape_html(message.caption or "")
-        text = (
-            f"{info} отправил(а) фото:\n"
-            f"<blockquote>{caption}</blockquote>"
-            if caption
-            else f"{info} отправил(а) фото"
+    user_info = format_user_link(user.id, user.full_name, user.username)
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            f"🟢 /start\n"
+            f"Пользователь: {user_info}\n"
+            f"Чат: <code>{message.chat.id}</code>\n"
+            f"Время: <code>{now_iso()}</code>",
+            parse_mode=ParseMode.HTML,
         )
-        sent_id = await send_photo_notice(bot, recipient, text, path)
-        if sent_id:
-            pending_photos[(recipient, sent_id)] = str(path)
-            pending_meta[(recipient, sent_id)] = {
-                "chat_id": message.chat.id,
-                "msg_id": message.message_id,
-                "user": info,
-                "caption": caption,
-            }
+    except Exception as e:
+        logging.error("Не удалось отправить /start админу: %s", e)
 
 
 @dp.message()
-async def on_any_message(message: Message, bot: Bot) -> None:
-    if message.text and message.text.startswith("/"):
+async def handle_any_message(message: Message, bot: Bot) -> None:
+    """Любое входящее сообщение: сохраняем в БД и уведомляем админа."""
+    user = message.from_user
+    if not user:
         return
-    photo_path_str = None
-    if message.photo:
-        photo = message.photo[-1]
-        unique = photo.file_unique_id
-        filename = f"{message.chat.id}_{message.message_id}_{unique}.jpg"
-        path = TEMP_DIR / filename
-        try:
-            file = await bot.get_file(photo.file_id)
-            await bot.download_file(file.file_path, destination=path)
-            photo_path_str = str(path)
-        except Exception as e:
-            logging.error("Ошибка скачивания фото: %s", e)
-    entry = build_cache_entry(message, photo_path_str)
-    messages_cache[(message.chat.id, message.message_id)] = entry
-    if len(messages_cache) > 5000:
-        oldest = next(iter(messages_cache))
-        messages_cache.pop(oldest, None)
 
+    ctype = content_type_of(message)
+    text = extract_text(message)
+    username = user.username
+    full_name = user.full_name
 
-# ---------- REPLY ----------
-
-@dp.message(F.reply_to_message)
-async def handle_reply(message: Message, bot: Bot) -> None:
-    if not message.from_user:
-        return
-    uid = message.from_user.id
-    rid = message.reply_to_message.message_id
-    path_str = pending_photos.pop((uid, rid), None)
-    meta = pending_meta.pop((uid, rid), {})
-    if not path_str:
-        await message.answer("На это сообщение нет временного фото для сохранения.")
-        return
-    src = Path(path_str)
-    if not src.exists():
-        await message.answer("Файл уже недоступен.")
-        return
-    ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-    dest = SAVED_DIR / f"u{uid}_{ts}_{src.name}"
     try:
-        src.rename(dest)
+        await save_message(
+            DB_PATH,
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            user_id=user.id,
+            username=username,
+            full_name=full_name,
+            content_type=ctype,
+            text=text,
+        )
     except Exception as e:
-        await message.answer(f"Ошибка сохранения: {e}")
-        return
-    saved_photos.append({
-        "owner_id": uid,
-        "path": str(dest),
-        "chat_id": meta.get("chat_id"),
-        "msg_id": meta.get("msg_id"),
-        "user": meta.get("user", ""),
-        "caption": meta.get("caption", ""),
-        "saved_at": ts,
-        "reply_text": message.text or "",
-    })
-    save_state()
-    await message.answer(f"✅ Фото сохранено навсегда: {dest.name}")
+        logging.error("Ошибка сохранения сообщения в БД: %s", e)
 
+    user_info = format_user_link(user.id, full_name, username)
+    body = (
+        f"💬 Новое сообщение\n"
+        f"От: {user_info}\n"
+        f"Чат: <code>{message.chat.id}</code> | msg_id: <code>{message.message_id}</code>\n"
+        f"Тип: <code>{escape(ctype)}</code>\n"
+        f"Время: <code>{now_iso()}</code>\n\n"
+        f"<blockquote>{escape(text)}</blockquote>"
+    )
 
-# ---------- EDIT ----------
+    try:
+        await bot.send_message(ADMIN_ID, body, parse_mode=ParseMode.HTML)
+    except Exception as e:
+        logging.error("Не удалось отправить уведомление о сообщении админу: %s", e)
+
 
 @dp.edited_message()
-@dp.edited_business_message()
-async def on_edited(message: Message, bot: Bot) -> None:
-    conn_id = getattr(message, "business_connection_id", None)
-    owner = business_owners.get(conn_id) if conn_id else None
-    recipient = resolve_recipient(conn_id, message.chat.id, owner)
+async def handle_edited_message(message: Message, bot: Bot) -> None:
+    """Редактирование: ищем старое, шлём Было/Стало/Diff, обновляем БД."""
+    user = message.from_user
+    if not user:
+        return
 
-    key = (message.chat.id, message.message_id)
-    old_entry = messages_cache.get(key)
-    old_text = old_entry["text"] if old_entry else "(не было в кэше)"
+    new_text = extract_text(message)
+    ctype = content_type_of(message)
+    username = user.username
+    full_name = user.full_name
 
-    new_entry = build_cache_entry(message, old_entry.get("photo") if old_entry else None)
-    messages_cache[key] = new_entry
-    chat_recipients[message.chat.id] = recipient
-    if owner:
-        chat_owner[message.chat.id] = owner
-    save_state()
+    old_row = None
+    try:
+        old_row = await get_message(DB_PATH, message.chat.id, message.message_id)
+    except Exception as e:
+        logging.error("Ошибка чтения сообщения из БД: %s", e)
 
-    info_html = format_user_html(message)
-    old_html = escape_html(old_text)
-    new_html = escape_html(message.text or message.caption or "")
+    old_text = old_row["text"] if old_row else None
+    edit_count = (old_row["edit_count"] + 1) if old_row else 1
 
-    text = (
-        f"{info_html} изменил(а) сообщение:\n\n"
-        f"Old:\n"
-        f"<blockquote>{old_html or '(пусто)'}</blockquote>\n\n"
-        f"New:\n"
-        f"<blockquote>{new_html or '(пусто)'}</blockquote>"
-    )
-    await notify_user(bot, recipient, text)
+    user_info = format_user_link(user.id, full_name, username)
+    edited_at = now_iso()
 
+    if old_row is None:
+        body = (
+            f"✏️ Сообщение отредактировано\n"
+            f"От: {user_info}\n"
+            f"Чат: <code>{message.chat.id}</code> | msg_id: <code>{message.message_id}</code>\n"
+            f"Когда: <code>{edited_at}</code>\n"
+            f"<i>Старый текст не найден в БД.</i>\n\n"
+            f"New:\n"
+            f"<blockquote>{escape(new_text)}</blockquote>"
+        )
+    else:
+        diff_html = make_diff_html(old_text or "", new_text)
+        body = (
+            f"✏️ Сообщение отредактировано\n"
+            f"От: {user_info}\n"
+            f"Чат: <code>{message.chat.id}</code> | msg_id: <code>{message.message_id}</code>\n"
+            f"Когда: <code>{edited_at}</code>\n"
+            f"Правка №{edit_count}\n\n"
+            f"Old:\n"
+            f"<blockquote>{escape(old_text or '(пусто)')}</blockquote>\n\n"
+            f"New:\n"
+            f"<blockquote>{escape(new_text)}</blockquote>\n\n"
+            f"Diff:\n"
+            f"<blockquote>{diff_html}</blockquote>"
+        )
 
-# ---------- DELETE ----------
+    try:
+        await bot.send_message(ADMIN_ID, body, parse_mode=ParseMode.HTML)
+    except Exception as e:
+        logging.error("Не удалось отправить уведомление о редактировании: %s", e)
 
-@dp.deleted_business_messages()
-async def on_deleted(business_deleted: BusinessMessagesDeleted, bot: Bot) -> None:
-    conn_id = getattr(business_deleted, "business_connection_id", None)
-    owner = business_owners.get(conn_id) if conn_id else None
-    recipient = resolve_recipient(conn_id, business_deleted.chat.id, owner)
-    chat_recipients[business_deleted.chat.id] = recipient
-    if owner:
-        chat_owner[business_deleted.chat.id] = owner
-    save_state()
-
-    for msg_id in business_deleted.message_ids:
-        entry = messages_cache.pop((business_deleted.chat.id, msg_id), None)
-        if entry:
-            info_html = format_user_from_cache(entry)
-            deleted_text = escape_html(entry.get("text") or "")
-            block = (
-                f"{info_html} удалил(а) сообщение:\n\n"
-                f"<blockquote>{deleted_text or '(без текста)'}</blockquote>"
+    try:
+        if old_row is None:
+            await save_message(
+                DB_PATH,
+                chat_id=message.chat.id,
+                message_id=message.message_id,
+                user_id=user.id,
+                username=username,
+                full_name=full_name,
+                content_type=ctype,
+                text=new_text,
             )
-            photo_str = entry.get("photo")
-            if photo_str and Path(photo_str).exists():
-                await send_photo_notice(bot, recipient, block, Path(photo_str))
-            else:
-                await notify_user(bot, recipient, block)
-        else:
-            await notify_user(
-                bot, recipient,
-                f"🗑 Удалено в чате {business_deleted.chat.id}:\n"
-                f"• msg_id={msg_id} (не было в кэше)",
-            )
+        await update_message_on_edit(
+            DB_PATH,
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            user_id=user.id,
+            username=username,
+            full_name=full_name,
+            old_text=old_text,
+            new_text=new_text,
+        )
+    except Exception as e:
+        logging.error("Ошибка обновления сообщения в БД: %s", e)
 
+
+# ------------------------- Точка входа -------------------------
 
 async def main() -> None:
-    if not TOKEN:
-        raise RuntimeError("BOT_TOKEN is not set")
-    load_state()
-    bot = Bot(token=TOKEN)
-    logging.info("Запуск polling... started_users=%s", started_users)
-    allowed_updates = [
-        "message", "edited_message",
-        "business_connection", "business_message",
-        "edited_business_message", "deleted_business_messages",
-    ]
-    await dp.start_polling(bot, allowed_updates=allowed_updates)
+    await init_db(DB_PATH)
+
+    bot = Bot(token=BOT_TOKEN)
+    logging.info("Запуск polling... ADMIN_ID=%s DB_PATH=%s", ADMIN_ID, DB_PATH)
+
+    await dp.start_polling(
+        bot,
+        allowed_updates=["message", "edited_message"],
+    )
 
 
 if __name__ == "__main__":
