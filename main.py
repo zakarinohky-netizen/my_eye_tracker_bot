@@ -10,6 +10,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BusinessConnection,
     BusinessMessagesDeleted,
+    FSInputFile,
     Message,
 )
 
@@ -28,14 +29,7 @@ STORAGE_FILE = Path(os.getenv("STORAGE_FILE", "storage.json"))
 
 dp = Dispatcher()
 
-# Кэш сообщений в памяти: (chat_id, message_id) -> (text, user_info)
 messages_cache: dict[tuple[int, int], tuple[str, str]] = {}
-
-# Постоянное хранилище (сохраняется на диск)
-# {
-#   "messages": { "chat_id:message_id": {"text": ..., "user": ..., "time": ...} },
-#   "photos": [ {"chat_id":..., "message_id":..., "file_id":..., "file_unique_id":..., "user":..., "caption":..., "time":...} ]
-# }
 storage: dict = {"messages": {}, "photos": []}
 
 
@@ -48,7 +42,7 @@ def load_storage() -> None:
             storage.setdefault("messages", {})
             storage.setdefault("photos", [])
             logging.info(
-                "Загружено из storage.json: сообщений=%s, фото=%s",
+                "Загружено: сообщений=%s, фото=%s",
                 len(storage["messages"]),
                 len(storage["photos"]),
             )
@@ -72,52 +66,55 @@ def format_user(msg: Message) -> str:
     return f"{name} ({username}) [{msg.from_user.id}]"
 
 
-async def notify_admin(bot: Bot, text: str, photo_file_id: str | None = None) -> None:
+async def notify_admin(bot: Bot, text: str, photo_path: Path | None = None) -> None:
     try:
         await bot.send_message(ADMIN_ID, text)
-        if photo_file_id:
-            await bot.send_photo(ADMIN_ID, photo_file_id, caption="📷 Сохранённое фото")
+        if photo_path and photo_path.exists():
+            # Отправляем как документ — не сжимается и открывается полностью
+            await bot.send_document(
+                ADMIN_ID,
+                FSInputFile(photo_path),
+                caption=f"📷 {photo_path.name}",
+            )
         logging.info("Уведомление отправлено админу %s", ADMIN_ID)
     except Exception as e:
-        logging.error("Не удалось отправить уведомление админу %s: %s", ADMIN_ID, e)
+        logging.error("Не удалось отправить уведомление: %s", e)
 
 
 @dp.message(CommandStart())
 async def handle_start(message: Message) -> None:
-    user_info = format_user(message)
-    logging.info(
-        "/start от %s | chat_id=%s | user_id=%s",
-        user_info,
-        message.chat.id,
-        message.from_user.id if message.from_user else None,
-    )
     await message.answer(
         "Бот запущен.\n"
-        "Отслеживаю удалённые, изменённые сообщения и фото.\n"
-        "Команда /photos — показать сохранённые фото."
+        "Присылаю удалённые, изменённые сообщения и фото.\n"
+        "/photos — последние сохранённые фото."
     )
 
 
 @dp.message(Command("photos"))
-async def handle_photos(message: Message, bot: Bot) -> None:
+async def handle_photos(message: Message) -> None:
     if message.from_user and message.from_user.id != ADMIN_ID:
         return
     photos = storage.get("photos", [])
     if not photos:
         await message.answer("Сохранённых фото пока нет.")
         return
-    await message.answer(f"Сохранено фото: {len(photos)}. Показываю последние 10...")
+    await message.answer(f"Показываю последние {min(10, len(photos))} из {len(photos)} фото:")
     for p in photos[-10:]:
-        caption = (
-            f"msg_id={p.get('message_id')} | чат={p.get('chat_id')}\n"
-            f"от: {p.get('user')}\n"
-            f"подпись: {p.get('caption') or '(нет)'}\n"
-            f"время: {p.get('time')}"
-        )
-        try:
-            await message.answer_photo(p["file_id"], caption=caption)
-        except Exception as e:
-            logging.error("Не удалось отправить сохранённое фото: %s", e)
+        path = p.get("local_path")
+        if path and Path(path).exists():
+            await message.answer_document(
+                FSInputFile(path),
+                caption=(
+                    f"чат={p['chat_id']} | msg_id={p['message_id']}\n"
+                    f"от: {p['user']}\n"
+                    f"подпись: {p.get('caption') or '(нет)'}\n"
+                    f"время: {p['time']}"
+                ),
+            )
+        else:
+            await message.answer(
+                f"Фото msg_id={p['message_id']} не найдено локально."
+            )
 
 
 @dp.business_connection()
@@ -130,23 +127,15 @@ async def on_business_connection(connection: BusinessConnection) -> None:
     )
 
 
-# ---------- СОХРАНЕНИЕ ТЕКСТА ----------
+# ---------- ТЕКСТ ----------
 
 @dp.message(F.text)
 @dp.business_message(F.text)
 async def save_text_message(message: Message) -> None:
     if not message.text:
         return
-
     user_info = format_user(message)
-    key = (message.chat.id, message.message_id)
-    messages_cache[key] = (message.text, user_info)
-
-    if len(messages_cache) > 5000:
-        oldest_key = next(iter(messages_cache))
-        messages_cache.pop(oldest_key, None)
-
-    # Постоянное сохранение
+    messages_cache[(message.chat.id, message.message_id)] = (message.text, user_info)
     storage["messages"][f"{message.chat.id}:{message.message_id}"] = {
         "text": message.text,
         "user": user_info,
@@ -156,17 +145,8 @@ async def save_text_message(message: Message) -> None:
     }
     save_storage()
 
-    logging.info(
-        "[Бизнес/Чат] Чат %s (%s) | %s | msg_id=%s: %s",
-        message.chat.id,
-        message.chat.type,
-        user_info,
-        message.message_id,
-        message.text,
-    )
 
-
-# ---------- СОХРАНЕНИЕ ФОТО ----------
+# ---------- ФОТО (включая "бомбочку"/view-once) ----------
 
 @dp.message(F.photo)
 @dp.business_message(F.photo)
@@ -175,19 +155,31 @@ async def save_photo_message(message: Message, bot: Bot) -> None:
         return
 
     user_info = format_user(message)
-    photo = message.photo[-1]  # самый большой размер
+    photo = message.photo[-1]  # максимальный размер
     file_id = photo.file_id
     file_unique = photo.file_unique_id
     caption = message.caption or "(без подписи)"
     now = datetime.utcnow().isoformat(timespec="seconds") + "Z"
 
-    # 1. Сохраняем в постоянное хранилище (file_id живёт в Telegram)
+    # Скачиваем СРАЗУ — у business-фото file_id может истечь
+    filename = f"{message.chat.id}_{message.message_id}_{file_unique}.jpg"
+    path = PHOTOS_DIR / filename
+    saved = False
+    try:
+        file = await bot.get_file(file_id)
+        await bot.download_file(file.file_path, destination=path)
+        saved = True
+        logging.info("Фото скачано: %s", path)
+    except Exception as e:
+        logging.error("Не удалось скачать фото %s: %s", file_id, e)
+
     storage["photos"].append(
         {
             "chat_id": message.chat.id,
             "message_id": message.message_id,
             "file_id": file_id,
             "file_unique_id": file_unique,
+            "local_path": str(path) if saved else None,
             "user": user_info,
             "caption": caption,
             "time": now,
@@ -195,33 +187,12 @@ async def save_photo_message(message: Message, bot: Bot) -> None:
     )
     save_storage()
 
-    # 2. Пытаемся скачать файл локально (на случай, если file_id протухнет)
-    filename = f"{message.chat.id}_{message.message_id}_{file_unique}.jpg"
-    path = PHOTOS_DIR / filename
-    saved_local = False
-    try:
-        file = await bot.get_file(file_id)
-        await bot.download_file(file.file_path, destination=path)
-        saved_local = True
-    except Exception as e:
-        logging.error("Не удалось скачать фото %s: %s", file_id, e)
-
-    # 3. Кэш для удаления
     messages_cache[(message.chat.id, message.message_id)] = (
         f"[ФОТО] {message.caption or ''}".strip(),
         user_info,
     )
 
-    logging.info(
-        "[ФОТО] Чат %s (%s) | %s | msg_id=%s | file_id=%s | saved_local=%s",
-        message.chat.id,
-        message.chat.type,
-        user_info,
-        message.message_id,
-        file_id,
-        saved_local,
-    )
-
+    # Отправляем админу сразу: и текст, и фото файлом
     await notify_admin(
         bot,
         f"📷 Получено фото\n"
@@ -229,8 +200,8 @@ async def save_photo_message(message: Message, bot: Bot) -> None:
         f"От: {user_info}\n"
         f"msg_id: {message.message_id}\n"
         f"Подпись: {caption}\n"
-        f"Локально: {'да' if saved_local else 'нет'} | file_id сохранён",
-        photo_file_id=file_id,
+        f"Скачано: {'да' if saved else 'НЕТ'}",
+        photo_path=path if saved else None,
     )
 
 
@@ -245,7 +216,6 @@ async def on_edited_text(message: Message, bot: Bot) -> None:
     old_text = old[0] if old else "(не было в кэше)"
 
     messages_cache[key] = (message.text or "", user_info)
-
     storage["messages"][f"{message.chat.id}:{message.message_id}"] = {
         "text": message.text or "",
         "user": user_info,
@@ -255,18 +225,9 @@ async def on_edited_text(message: Message, bot: Bot) -> None:
     }
     save_storage()
 
-    logging.warning(
-        "РЕДАКТИРОВАНО в чате %s | %s | msg_id=%s | было: %s | стало: %s",
-        message.chat.id,
-        user_info,
-        message.message_id,
-        old_text,
-        message.text,
-    )
-
     await notify_admin(
         bot,
-        f"✏️ Сообщение отредактировано\n"
+        f"✏️ Редактирование\n"
         f"Чат: {message.chat.id}\n"
         f"От: {user_info}\n"
         f"msg_id: {message.message_id}\n"
@@ -282,14 +243,7 @@ async def on_deleted_business_messages(
     business_deleted: BusinessMessagesDeleted,
     bot: Bot,
 ) -> None:
-    logging.info(
-        "Получено событие удаления: conn=%s | chat_id=%s | message_ids=%s",
-        business_deleted.business_connection_id,
-        business_deleted.chat.id,
-        business_deleted.message_ids,
-    )
-
-    lines = [f"🗑 Удалено сообщение в чате {business_deleted.chat.id}:"]
+    lines = [f"🗑 Удалено в чате {business_deleted.chat.id}:"]
     for msg_id in business_deleted.message_ids:
         key = (business_deleted.chat.id, msg_id)
         cached = messages_cache.pop(key, None)
@@ -297,45 +251,19 @@ async def on_deleted_business_messages(
         if cached:
             text, user_info = cached
             lines.append(f"• {user_info} | msg_id={msg_id}\n  {text}")
-            logging.warning(
-                "УДАЛЕНО в чате %s | %s | msg_id=%s: %s",
-                business_deleted.chat.id,
-                user_info,
-                msg_id,
-                text,
-            )
         elif stored:
             lines.append(f"• {stored['user']} | msg_id={msg_id}\n  {stored['text']}")
-            logging.warning(
-                "УДАЛЕНО (из storage) в чате %s | %s | msg_id=%s: %s",
-                business_deleted.chat.id,
-                stored["user"],
-                msg_id,
-                stored["text"],
-            )
         else:
-            lines.append(f"• msg_id={msg_id} (не было в кэше и storage)")
-            logging.warning(
-                "УДАЛЕНО в чате %s | msg_id=%s (не было в кэше и storage)",
-                business_deleted.chat.id,
-                msg_id,
-            )
-
+            lines.append(f"• msg_id={msg_id} (нет в кэше)")
     await notify_admin(bot, "\n".join(lines))
 
 
 async def main() -> None:
     if not TOKEN:
         raise RuntimeError("BOT_TOKEN is not set")
-
     load_storage()
     bot = Bot(token=TOKEN)
-    logging.info(
-        "Запуск polling... ADMIN_ID=%s | STORAGE_FILE=%s",
-        ADMIN_ID,
-        STORAGE_FILE.resolve(),
-    )
-
+    logging.info("Запуск... ADMIN_ID=%s | PHOTOS_DIR=%s", ADMIN_ID, PHOTOS_DIR.resolve())
     allowed_updates = [
         "message",
         "edited_message",
@@ -344,8 +272,6 @@ async def main() -> None:
         "edited_business_message",
         "deleted_business_messages",
     ]
-    logging.info("allowed_updates: %s", allowed_updates)
-
     await dp.start_polling(bot, allowed_updates=allowed_updates)
 
 
