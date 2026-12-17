@@ -5,6 +5,7 @@ import logging
 import os
 from datetime import datetime
 from pathlib import Path
+
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -70,7 +71,7 @@ user_languages: dict[str, str] = load_json(LANGUAGES_FILE, {})
 
 SUPPORTED_LANGUAGES = ("ru", "en", "uk")
 
-LOCALIZATION: dict[str, dict[str, str]] = {
+LOCALIZATION: dict[str, dict[str, object]] = {
     "ru": {
         "lang_name": "🇷🇺 Русский",
         "btn_connect": "🟢 Подключить",
@@ -87,19 +88,15 @@ LOCALIZATION: dict[str, dict[str, str]] = {
             "<blockquote>1. Нажмите кнопку \"🟢 Подключить\"\n"
             "2. Выберите \"Автоматизация чатов\" и напишите в поле для ввода: @{bot_username}</blockquote>"
         ),
-        "preview": (
-            "<b>Пример работы уведомлений</b>\n\n"
-            "• При удалении сообщения собеседником бот пришлёт текст или медиа из кеша\n"
-            "• При изменении сообщения покажет версии <b>Old</b> и <b>New</b>\n"
-            "• Укажите ссылку в <code>PREVIEW_PHOTO_URL</code> (в Railway Variables), "
-            "чтобы прикладывать сюда нужную картинку"
-        ),
         "connect": (
-            "<b>Как подключить бота к аккаунту:</b>\n\n"
-            "1. Откройте в Telegram: <b>Настройки → Мой профиль → Автоматизация чатов</b> "
-            "(или <b>Настройки → Telegram Business → Чат-боты</b>).\n"
-            "2. Введите юзернейм бота: <code>@{bot_username}</code> и выберите нужные чаты.\n"
-            "3. Нажмите галочку/сохранить — после этого бот начнёт присылать уведомления сюда."
+            "<b>Трекер сообщений запущен!</b>\n\n"
+            "Я работаю индивидуально для каждого аккаунта: уведомления об удалённых и изменённых сообщениях "
+            "приходят <b>только вам</b> в этот чат.\n\n"
+            "<b>Как подключить:</b>\n"
+            "1. Откройте в Telegram: <b>Настройки → Telegram Business → Чат-боты</b> "
+            "(или <b>Автоматизация чатов</b>).\n"
+            "2. Выберите <code>@{bot_username}</code> и укажите нужные чаты.\n"
+            "3. После этого удалённые и изменённые сообщения будут приходить сюда автоматически."
         ),
         "how_it_works": (
             "<b>Демонстрация работы бота</b>\n\n"
@@ -108,8 +105,14 @@ LOCALIZATION: dict[str, dict[str, str]] = {
             "<b>Видео 3:</b> Уведомление об удалении сообщения собеседником\n\n"
             "<b>Бот работает даже когда вы оффлайн!</b>"
         ),
+        "preview": (
+            "<b>Пример уведомлений бота</b>\n\n"
+            "• При изменении сообщения собеседником бот покажет версии <b>Old</b> и <b>New</b>\n"
+            "• При удалении сообщения бот пришлёт сохранённый текст или медиа из кеша\n"
+            "• Задайте <code>PREVIEW_PHOTO_URL</code> в Railway Variables, чтобы прикладывать картинку сюда"
+        ),
         "choose_lang": "🌐 <b>Выберите язык интерфейса:</b>\nChoose interface language:\nОберіть мову інтерфейсу:",
-        "lang_changed": "✅ Язык изменён на <b>🇷🇺 Русский</b>.",
+        "lang_changed": "✅ Язык изменён на",
         "media_types": {
             "photo": "фото",
             "spoiler_photo": "фото со спойлером",
@@ -126,6 +129,10 @@ LOCALIZATION: dict[str, dict[str, str]] = {
         "chat_prefix": "Чат",
         "edited_action": "изменил(а) сообщение:",
         "deleted_action": "удалил(а) сообщение:",
+        "sent_at": "Отправлено",
+        "edited_at": "Изменено",
+        "deleted_at": "Удалено",
+        "timed_media_badge": "⏱ <b>Одноразовое / с таймером</b>",
         "old_not_cached": "<i>[исходный текст не был в кеше до изменения]</i>",
         "reply_prefix": "Ответ на",
         "empty_text": "[пусто]",
@@ -149,19 +156,15 @@ LOCALIZATION: dict[str, dict[str, str]] = {
             "<blockquote>1. Tap \"🟢 Connect\"\n"
             "2. Choose \"Chat Automation\" and enter: @{bot_username}</blockquote>"
         ),
-        "preview": (
-            "<b>Notification Preview Example</b>\n\n"
-            "• When a chat partner deletes a message, the bot sends cached text or media\n"
-            "• When a message is edited, it shows <b>Old</b> and <b>New</b> versions\n"
-            "• Set <code>PREVIEW_PHOTO_URL</code> (in Railway Variables) "
-            "to attach a custom preview image here"
-        ),
         "connect": (
-            "<b>How to connect the bot to your account:</b>\n\n"
-            "1. Open Telegram: <b>Settings → My Profile → Chat Automation</b> "
-            "(or <b>Settings → Telegram Business → Chatbots</b>).\n"
-            "2. Enter the bot username: <code>@{bot_username}</code> and select the desired chats.\n"
-            "3. Tap save/checkmark — after that, notifications will arrive here."
+            "<b>Message tracker is active!</b>\n\n"
+            "I work individually for each account: notifications about deleted and edited messages "
+            "are sent <b>only to you</b> in this chat.\n\n"
+            "<b>How to connect:</b>\n"
+            "1. Open Telegram: <b>Settings → Telegram Business → Chatbots</b> "
+            "(or <b>Chat Automation</b>).\n"
+            "2. Select <code>@{bot_username}</code> and choose the desired chats.\n"
+            "3. After that, deleted and edited messages will arrive here automatically."
         ),
         "how_it_works": (
             "<b>Bot Demonstration</b>\n\n"
@@ -170,8 +173,14 @@ LOCALIZATION: dict[str, dict[str, str]] = {
             "<b>Video 3:</b> Notification when a partner deletes a message\n\n"
             "<b>The bot works even when you are offline!</b>"
         ),
+        "preview": (
+            "<b>Bot Notification Preview</b>\n\n"
+            "• When a partner edits a message, the bot shows <b>Old</b> and <b>New</b> versions\n"
+            "• When a message is deleted, the bot sends cached text or media\n"
+            "• Set <code>PREVIEW_PHOTO_URL</code> in Railway Variables to attach an image here"
+        ),
         "choose_lang": "🌐 <b>Choose interface language:</b>\nВыберите язык интерфейса:\nОберіть мову інтерфейсу:",
-        "lang_changed": "✅ Language changed to <b>🇬🇧 English</b>.",
+        "lang_changed": "✅ Language changed to",
         "media_types": {
             "photo": "photo",
             "spoiler_photo": "spoiler photo",
@@ -188,6 +197,10 @@ LOCALIZATION: dict[str, dict[str, str]] = {
         "chat_prefix": "Chat",
         "edited_action": "edited a message:",
         "deleted_action": "deleted a message:",
+        "sent_at": "Sent",
+        "edited_at": "Edited",
+        "deleted_at": "Deleted",
+        "timed_media_badge": "⏱ <b>View-once / self-destruct</b>",
         "old_not_cached": "<i>[original text was not cached before editing]</i>",
         "reply_prefix": "Reply to",
         "empty_text": "[empty]",
@@ -211,19 +224,15 @@ LOCALIZATION: dict[str, dict[str, str]] = {
             "<blockquote>1. Натисніть кнопку \"🟢 Підключити\"\n"
             "2. Оберіть \"Автоматизація чатів\" і введіть: @{bot_username}</blockquote>"
         ),
-        "preview": (
-            "<b>Приклад роботи сповіщень</b>\n\n"
-            "• Під час видалення повідомлення співрозмовником бот надішле текст або медіа з кешу\n"
-            "• Під час редагування повідомлення покаже версії <b>Old</b> та <b>New</b>\n"
-            "• Вкажіть посилання у <code>PREVIEW_PHOTO_URL</code> (у Railway Variables), "
-            "щоб додавати сюди потрібне зображення"
-        ),
         "connect": (
-            "<b>Як підключити бота до акаунту:</b>\n\n"
-            "1. Відкрийте в Telegram: <b>Налаштування → Мій профіль → Автоматизація чатів</b> "
-            "(або <b>Налаштування → Telegram Business → Чат-боти</b>).\n"
-            "2. Введіть юзернейм бота: <code>@{bot_username}</code> та оберіть потрібні чати.\n"
-            "3. Натисніть галочку/зберегти — після цього бот почне надсилати сповіщення сюди."
+            "<b>Трекер повідомлень запущено!</b>\n\n"
+            "Я працюю індивідуально для кожного акаунту: сповіщення про видалені та змінені повідомлення "
+            "надходять <b>лише вам</b> у цей чат.\n\n"
+            "<b>Як підключити:</b>\n"
+            "1. Відкрийте в Telegram: <b>Налаштування → Telegram Business → Чат-боти</b> "
+            "(або <b>Автоматизація чатів</b>).\n"
+            "2. Оберіть <code>@{bot_username}</code> та вкажіть потрібні чати.\n"
+            "3. Після цього видалені та змінені повідомлення надходитимуть сюди автоматично."
         ),
         "how_it_works": (
             "<b>Демонстрація роботи бота</b>\n\n"
@@ -232,8 +241,14 @@ LOCALIZATION: dict[str, dict[str, str]] = {
             "<b>Відео 3:</b> Сповіщення про видалення повідомлення співрозмовником\n\n"
             "<b>Бот працює навіть коли ви офлайн!</b>"
         ),
+        "preview": (
+            "<b>Приклад сповіщень бота</b>\n\n"
+            "• Під час редагування повідомлення співрозмовником бот покаже версії <b>Old</b> та <b>New</b>\n"
+            "• Під час видалення повідомлення бот надішле збережений текст або медіа з кешу\n"
+            "• Вкажіть <code>PREVIEW_PHOTO_URL</code> у Railway Variables, щоб додавати сюди картинку"
+        ),
         "choose_lang": "🌐 <b>Оберіть мову інтерфейсу:</b>\nВыберите язык интерфейса:\nChoose interface language:",
-        "lang_changed": "✅ Мову змінено на <b>🇺🇦 Українська</b>.",
+        "lang_changed": "✅ Мову змінено на",
         "media_types": {
             "photo": "фото",
             "spoiler_photo": "фото зі спойлером",
@@ -250,6 +265,10 @@ LOCALIZATION: dict[str, dict[str, str]] = {
         "chat_prefix": "Чат",
         "edited_action": "змінив(ла) повідомлення:",
         "deleted_action": "видалив(ла) повідомлення:",
+        "sent_at": "Надіслано",
+        "edited_at": "Змінено",
+        "deleted_at": "Видалено",
+        "timed_media_badge": "⏱ <b>Одноразове / з таймером</b>",
         "old_not_cached": "<i>[початковий текст не був у кеші до зміни]</i>",
         "reply_prefix": "Відповідь на",
         "empty_text": "[порожньо]",
@@ -291,11 +310,10 @@ def set_user_lang(user_id: int, lang: str) -> str:
 def t(lang: str, key: str, **kwargs) -> str:
     pack = LOCALIZATION.get(lang, LOCALIZATION["ru"])
     template = pack.get(key)
-    if template is None:
-        template = LOCALIZATION["ru"].get(key, key)
-    if isinstance(template, str):
-        return template.format(**kwargs) if kwargs else template
-    return str(template)
+    if not isinstance(template, str):
+        fallback = LOCALIZATION["ru"].get(key, key)
+        template = fallback if isinstance(fallback, str) else key
+    return template.format(**kwargs) if kwargs else template
 
 
 def format_media_label(lang: str, media_type: str | None) -> str:
@@ -347,15 +365,19 @@ def extract_message_payload(msg: Message) -> dict:
     text = msg.text or msg.caption or ""
     media_type = None
     file_id = None
+    is_timed = False
 
     if msg.photo:
         media_type = "photo"
         file_id = msg.photo[-1].file_id
         if getattr(msg, "has_media_spoiler", False):
             media_type = "spoiler_photo"
+            is_timed = True
     elif msg.video:
         media_type = "video"
         file_id = msg.video.file_id
+        if getattr(msg, "has_media_spoiler", False):
+            is_timed = True
     elif msg.voice:
         media_type = "voice"
         file_id = msg.voice.file_id
@@ -374,6 +396,11 @@ def extract_message_payload(msg: Message) -> dict:
     elif msg.animation:
         media_type = "animation"
         file_id = msg.animation.file_id
+        if getattr(msg, "has_media_spoiler", False):
+            is_timed = True
+
+    if getattr(msg, "has_protected_content", False):
+        is_timed = True
 
     sender_name = "Неизвестный"
     sender_full_name = "Неизвестный"
@@ -409,8 +436,19 @@ def extract_message_payload(msg: Message) -> dict:
         "text": text,
         "media_type": media_type,
         "file_id": file_id,
+        "is_timed": is_timed,
         "date": datetime.utcnow().isoformat(),
     }
+
+
+def format_timestamp(iso_str: str | None) -> str:
+    if not iso_str:
+        return datetime.utcnow().strftime("%d.%m.%Y %H:%M:%S")
+    try:
+        dt = datetime.fromisoformat(iso_str)
+        return dt.strftime("%d.%m.%Y %H:%M:%S")
+    except Exception:
+        return iso_str
 
 
 def get_footer() -> str:
@@ -501,20 +539,16 @@ def build_main_keyboard(lang: str = "ru") -> ReplyKeyboardMarkup:
 def build_language_keyboard(current_lang: str) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     for code in SUPPORTED_LANGUAGES:
-        label = LOCALIZATION[code]["lang_name"]
+        label = str(LOCALIZATION[code]["lang_name"])
         if code == current_lang:
             label = f"• {label} •"
         rows.append([InlineKeyboardButton(text=label, callback_data=f"set_lang:{code}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def build_welcome_caption(bot_username: str, lang: str = "ru") -> str:
-    safe_bot = html.escape(bot_username or "bot")
-    return t(lang, "welcome", bot_username=safe_bot)
-
-
 async def send_welcome_screen(message: Message, bot: Bot, lang: str) -> None:
-    caption = build_welcome_caption(bot_username_cache, lang=lang)
+    safe_bot = html.escape(bot_username_cache or "bot")
+    caption = t(lang, "welcome", bot_username=safe_bot)
     keyboard = build_main_keyboard(lang=lang)
     try:
         if WELCOME_PHOTO_URL:
@@ -555,6 +589,28 @@ async def cmd_language(message: Message) -> None:
     )
 
 
+@dp.message(Command("preview"))
+async def cmd_preview(message: Message, bot: Bot) -> None:
+    user_id = message.from_user.id if message.from_user else None
+    lang_code = message.from_user.language_code if message.from_user else None
+    lang = get_user_lang(user_id, lang_code)
+    caption = t(lang, "preview")
+    keyboard = build_main_keyboard(lang=lang)
+    try:
+        if PREVIEW_PHOTO_URL:
+            await bot.send_photo(
+                chat_id=message.chat.id,
+                photo=PREVIEW_PHOTO_URL,
+                caption=caption,
+                reply_markup=keyboard,
+            )
+        else:
+            await message.answer(text=caption, reply_markup=keyboard)
+    except Exception as e:
+        logger.warning(f"Не удалось отправить превью с картинкой ({e}), отправляю текстом.")
+        await message.answer(text=caption, reply_markup=keyboard)
+
+
 @dp.callback_query(F.data.startswith("set_lang:"))
 async def cb_set_language(callback: CallbackQuery, bot: Bot) -> None:
     raw_lang = callback.data.split(":", 1)[1].strip().lower() if callback.data else "ru"
@@ -564,8 +620,8 @@ async def cb_set_language(callback: CallbackQuery, bot: Bot) -> None:
     if user_id is not None:
         set_user_lang(user_id, chosen_lang)
 
-    lang_label = LOCALIZATION[chosen_lang]["lang_name"]
-    changed_text = f"{t(chosen_lang, 'lang_changed')} ({html.escape(lang_label)})"
+    lang_label = str(LOCALIZATION[chosen_lang]["lang_name"])
+    changed_text = f"{t(chosen_lang, 'lang_changed')} <b>{html.escape(lang_label)}</b>."
 
     if callback.message:
         try:
@@ -584,33 +640,14 @@ async def cb_set_language(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer(text=html.unescape(lang_label))
     except Exception:
         await callback.answer()
-    user_id = message.from_user.id if message.from_user else None
-    lang_code = message.from_user.language_code if message.from_user else None
-    lang = get_user_lang(user_id, lang_code)
-
-    caption = t(lang, "preview")
-    keyboard = build_main_keyboard(lang=lang)
-    try:
-        if PREVIEW_PHOTO_URL:
-            await bot.send_photo(
-                chat_id=message.chat.id,
-                photo=PREVIEW_PHOTO_URL,
-                caption=caption,
-                reply_markup=keyboard,
-            )
-        else:
-            await message.answer(text=caption, reply_markup=keyboard)
-    except Exception as e:
-        logger.warning(f"Не удалось отправить превью с картинкой ({e}), отправляю текстом.")
-        await message.answer(text=caption, reply_markup=keyboard)
 
 
 @dp.message(
     F.text.in_(
         [
-            LOCALIZATION["ru"]["btn_connect"],
-            LOCALIZATION["en"]["btn_connect"],
-            LOCALIZATION["uk"]["btn_connect"],
+            str(LOCALIZATION["ru"]["btn_connect"]),
+            str(LOCALIZATION["en"]["btn_connect"]),
+            str(LOCALIZATION["uk"]["btn_connect"]),
         ]
     )
 )
@@ -620,7 +657,7 @@ async def btn_connect(message: Message) -> None:
     lang = get_user_lang(user_id, lang_code)
     safe_bot = html.escape(bot_username_cache or "bot")
     await message.answer(
-        t(lang, "connect", bot_username=safe_bot),
+        text=t(lang, "connect", bot_username=safe_bot),
         reply_markup=build_main_keyboard(lang=lang),
     )
 
@@ -628,9 +665,9 @@ async def btn_connect(message: Message) -> None:
 @dp.message(
     F.text.in_(
         [
-            LOCALIZATION["ru"]["btn_how_it_works"],
-            LOCALIZATION["en"]["btn_how_it_works"],
-            LOCALIZATION["uk"]["btn_how_it_works"],
+            str(LOCALIZATION["ru"]["btn_how_it_works"]),
+            str(LOCALIZATION["en"]["btn_how_it_works"]),
+            str(LOCALIZATION["uk"]["btn_how_it_works"]),
         ]
     )
 )
@@ -639,7 +676,7 @@ async def btn_how_it_works(message: Message) -> None:
     lang_code = message.from_user.language_code if message.from_user else None
     lang = get_user_lang(user_id, lang_code)
     await message.answer(
-        t(lang, "how_it_works"),
+        text=t(lang, "how_it_works"),
         reply_markup=build_main_keyboard(lang=lang),
     )
 
@@ -647,9 +684,9 @@ async def btn_how_it_works(message: Message) -> None:
 @dp.message(
     F.text.in_(
         [
-            LOCALIZATION["ru"]["btn_language"],
-            LOCALIZATION["en"]["btn_language"],
-            LOCALIZATION["uk"]["btn_language"],
+            str(LOCALIZATION["ru"]["btn_language"]),
+            str(LOCALIZATION["en"]["btn_language"]),
+            str(LOCALIZATION["uk"]["btn_language"]),
         ]
     )
 )
@@ -737,8 +774,15 @@ async def on_edited_business_message(message: Message, bot: Bot) -> None:
         unknown_label=t(owner_lang, "unknown_sender"),
     )
 
+    sent_time = format_timestamp((old_data or {}).get("date"))
+    edit_time = format_timestamp(new_data.get("date"))
+    timed_line = f"{t(owner_lang, 'timed_media_badge')}\n" if new_data.get("is_timed") else ""
+
     report = (
-        f"{header} {t(owner_lang, 'edited_action')}\n\n"
+        f"{header} {t(owner_lang, 'edited_action')}\n"
+        f"{timed_line}"
+        f"🕒 {t(owner_lang, 'sent_at')}: <code>{sent_time}</code>\n"
+        f"✏️ {t(owner_lang, 'edited_at')}: <code>{edit_time}</code>\n\n"
         f"Old:\n"
         f"<blockquote>{old_text}</blockquote>\n\n"
         f"New:\n"
@@ -796,8 +840,15 @@ async def on_deleted_business_messages(deleted: BusinessMessagesDeleted, bot: Bo
                 if media_type
                 else t(owner_lang, "content_unavailable")
             )
+            sent_time = format_timestamp(cached.get("date"))
+            delete_time = datetime.utcnow().strftime("%d.%m.%Y %H:%M:%S")
+            timed_line = f"{t(owner_lang, 'timed_media_badge')}\n" if cached.get("is_timed") else ""
+
             report = (
-                f"{header} {t(owner_lang, 'deleted_action')}\n\n"
+                f"{header} {t(owner_lang, 'deleted_action')}\n"
+                f"{timed_line}"
+                f"🕒 {t(owner_lang, 'sent_at')}: <code>{sent_time}</code>\n"
+                f"🗑 {t(owner_lang, 'deleted_at')}: <code>{delete_time}</code>\n\n"
                 f"<blockquote>{body}</blockquote>"
                 f"{get_footer()}"
             )
@@ -815,8 +866,10 @@ async def on_deleted_business_messages(deleted: BusinessMessagesDeleted, bot: Bo
                 sender_username=deleted.chat.username if deleted.chat else None,
                 unknown_label=t(owner_lang, "unknown_sender"),
             )
+            delete_time = datetime.utcnow().strftime("%d.%m.%Y %H:%M:%S")
             report = (
-                f"{header} {t(owner_lang, 'deleted_action')}\n\n"
+                f"{header} {t(owner_lang, 'deleted_action')}\n"
+                f"🗑 {t(owner_lang, 'deleted_at')}: <code>{delete_time}</code>\n\n"
                 f"<blockquote>{t(owner_lang, 'deleted_not_cached', msg_id=msg_id)}</blockquote>"
                 f"{get_footer()}"
             )
