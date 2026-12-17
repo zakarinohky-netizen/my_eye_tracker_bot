@@ -110,6 +110,17 @@ LOCALIZATION: dict[str, dict[str, str]] = {
         ),
         "choose_lang": "🌐 <b>Выберите язык интерфейса:</b>\nChoose interface language:\nОберіть мову інтерфейсу:",
         "lang_changed": "✅ Язык изменён на <b>🇷🇺 Русский</b>.",
+        "media_types": {
+            "photo": "фото",
+            "spoiler_photo": "фото со спойлером",
+            "video": "видео",
+            "voice": "голосовое сообщение",
+            "audio": "аудио",
+            "video_note": "видеосообщение",
+            "document": "документ",
+            "sticker": "стикер",
+            "animation": "GIF",
+        },
         "unknown_sender": "Неизвестный",
         "private_chat": "Личный чат",
         "chat_prefix": "Чат",
@@ -161,6 +172,17 @@ LOCALIZATION: dict[str, dict[str, str]] = {
         ),
         "choose_lang": "🌐 <b>Choose interface language:</b>\nВыберите язык интерфейса:\nОберіть мову інтерфейсу:",
         "lang_changed": "✅ Language changed to <b>🇬🇧 English</b>.",
+        "media_types": {
+            "photo": "photo",
+            "spoiler_photo": "spoiler photo",
+            "video": "video",
+            "voice": "voice message",
+            "audio": "audio",
+            "video_note": "video note",
+            "document": "document",
+            "sticker": "sticker",
+            "animation": "GIF",
+        },
         "unknown_sender": "Unknown",
         "private_chat": "Private chat",
         "chat_prefix": "Chat",
@@ -212,6 +234,17 @@ LOCALIZATION: dict[str, dict[str, str]] = {
         ),
         "choose_lang": "🌐 <b>Оберіть мову інтерфейсу:</b>\nВыберите язык интерфейса:\nChoose interface language:",
         "lang_changed": "✅ Мову змінено на <b>🇺🇦 Українська</b>.",
+        "media_types": {
+            "photo": "фото",
+            "spoiler_photo": "фото зі спойлером",
+            "video": "відео",
+            "voice": "голосове повідомлення",
+            "audio": "аудіо",
+            "video_note": "відеоповідомлення",
+            "document": "документ",
+            "sticker": "стікер",
+            "animation": "GIF",
+        },
         "unknown_sender": "Невідомий",
         "private_chat": "Особистий чат",
         "chat_prefix": "Чат",
@@ -257,8 +290,23 @@ def set_user_lang(user_id: int, lang: str) -> str:
 
 def t(lang: str, key: str, **kwargs) -> str:
     pack = LOCALIZATION.get(lang, LOCALIZATION["ru"])
-    template = pack.get(key) or LOCALIZATION["ru"].get(key) or key
-    return template.format(**kwargs) if kwargs else template
+    template = pack.get(key)
+    if template is None:
+        template = LOCALIZATION["ru"].get(key, key)
+    if isinstance(template, str):
+        return template.format(**kwargs) if kwargs else template
+    return str(template)
+
+
+def format_media_label(lang: str, media_type: str | None) -> str:
+    if not media_type:
+        return ""
+    pack = LOCALIZATION.get(lang, LOCALIZATION["ru"])
+    fallback_pack = LOCALIZATION["ru"]
+    media_map = pack.get("media_types") if isinstance(pack.get("media_types"), dict) else {}
+    fallback_map = fallback_pack.get("media_types") if isinstance(fallback_pack.get("media_types"), dict) else {}
+    translated = media_map.get(media_type) or fallback_map.get(media_type) or media_type
+    return t(lang, "media_placeholder", media_type=html.escape(str(translated)))
 
 
 BOT_SIGNATURE = os.getenv("BOT_SIGNATURE", "").strip()
@@ -509,33 +557,33 @@ async def cmd_language(message: Message) -> None:
 
 @dp.callback_query(F.data.startswith("set_lang:"))
 async def cb_set_language(callback: CallbackQuery, bot: Bot) -> None:
-    chosen_lang = callback.data.split(":", 1)[1] if callback.data else "ru"
-    if chosen_lang not in SUPPORTED_LANGUAGES:
-        chosen_lang = "ru"
+    raw_lang = callback.data.split(":", 1)[1].strip().lower() if callback.data else "ru"
+    chosen_lang = raw_lang if raw_lang in SUPPORTED_LANGUAGES else "ru"
 
     user_id = callback.from_user.id if callback.from_user else None
     if user_id is not None:
         set_user_lang(user_id, chosen_lang)
 
+    lang_label = LOCALIZATION[chosen_lang]["lang_name"]
+    changed_text = f"{t(chosen_lang, 'lang_changed')} ({html.escape(lang_label)})"
+
     if callback.message:
         try:
-            await callback.message.edit_text(
-                text=t(chosen_lang, "lang_changed"),
-            )
+            await callback.message.edit_text(text=changed_text)
         except Exception:
-            pass
-        await callback.message.answer(
-            text=t(chosen_lang, "lang_changed"),
-            reply_markup=build_main_keyboard(chosen_lang),
-        )
+            try:
+                await callback.message.answer(
+                    text=changed_text,
+                    reply_markup=build_main_keyboard(chosen_lang),
+                )
+            except Exception as e:
+                logger.warning(f"Не удалось отправить подтверждение смены языка: {e}")
         await send_welcome_screen(callback.message, bot, lang=chosen_lang)
 
-    await callback.answer()
-
-
-@dp.message(Command("preview"))
-async def cmd_preview(message: Message, bot: Bot) -> None:
-    """Отправляет визуальный пример/демонстрацию по отдельной команде."""
+    try:
+        await callback.answer(text=html.unescape(lang_label))
+    except Exception:
+        await callback.answer()
     user_id = message.from_user.id if message.from_user else None
     lang_code = message.from_user.language_code if message.from_user else None
     lang = get_user_lang(user_id, lang_code)
@@ -744,7 +792,7 @@ async def on_deleted_business_messages(deleted: BusinessMessagesDeleted, bot: Bo
             )
 
             body = html.escape(text) if text else (
-                t(owner_lang, "media_placeholder", media_type=html.escape(media_type))
+                format_media_label(owner_lang, media_type)
                 if media_type
                 else t(owner_lang, "content_unavailable")
             )
