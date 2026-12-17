@@ -729,3 +729,207 @@ async def on_business_message(message: Message, bot: Bot) -> None:
         messages_cache[key] = payload
         save_json(STORAGE_FILE, messages_cache)
         return
+
+    payload = extract_message_payload(message)
+    key = make_msg_key(conn_id, message.chat.id, message.message_id)
+    messages_cache[key] = payload
+    save_json(STORAGE_FILE, messages_cache)
+
+    is_timed = bool(payload.get("is_timed")) or bool(
+        getattr(message, "ttl_seconds", None) or getattr(message, "view_once", False)
+    )
+
+    if is_timed and not notified_timed.get(key):
+        notified_timed[key] = True
+
+        owner_lang = get_user_lang(owner_id)
+        text = payload.get("text") or ""
+        media_type = payload.get("media_type")
+        file_id = payload.get("file_id")
+
+        header = format_user_header(
+            sender_id=payload.get("sender_id"),
+            sender_full_name=payload.get("sender_full_name") or payload.get("sender_name") or t(owner_lang, "unknown_sender"),
+            sender_username=payload.get("sender_username"),
+            unknown_label=t(owner_lang, "unknown_sender"),
+        )
+
+        sent_time = format_timestamp(payload.get("date"))
+        body = html.escape(text) if text else (
+            format_media_label(owner_lang, media_type)
+            if media_type
+            else t(owner_lang, "content_unavailable")
+        )
+
+        report = (
+            f"{header}\n"
+            f"{t(owner_lang, 'timed_media_badge')}\n"
+            f"🕒 {t(owner_lang, 'sent_at')}: <code>{sent_time}</code>\n\n"
+            f"<blockquote>{body}</blockquote>"
+            f"{get_footer()}"
+        )
+
+        await send_to_owner(
+            bot=bot,
+            conn_id=conn_id,
+            text=report,
+            media_type=media_type,
+            file_id=file_id,
+        )
+
+
+@dp.edited_business_message()
+async def on_edited_business_message(message: Message, bot: Bot) -> None:
+    conn_id = message.business_connection_id
+    if not conn_id or not message.chat:
+        return
+
+    owner_id = await resolve_owner_id(bot, conn_id)
+    sender_id = message.from_user.id if message.from_user else None
+    owner_lang = get_user_lang(owner_id)
+
+    key = make_msg_key(conn_id, message.chat.id, message.message_id)
+    old_data = messages_cache.get(key)
+    new_data = extract_message_payload(message)
+
+    messages_cache[key] = new_data
+    save_json(STORAGE_FILE, messages_cache)
+
+    if owner_id is not None and sender_id == owner_id:
+        return
+
+    raw_old_text = (old_data or {}).get("text")
+    if raw_old_text:
+        old_text = html.escape(raw_old_text)
+    elif message.reply_to_message and (message.reply_to_message.text or message.reply_to_message.caption):
+        replied_text = message.reply_to_message.text or message.reply_to_message.caption or ""
+        old_text = f"<i>[{t(owner_lang, 'reply_prefix')}: {html.escape(replied_text)}]</i>"
+    else:
+        old_text = t(owner_lang, "old_not_cached")
+
+    new_text = html.escape(new_data.get("text") or t(owner_lang, "empty_text"))
+
+    header = format_user_header(
+        sender_id=new_data.get("sender_id"),
+        sender_full_name=new_data.get("sender_full_name") or new_data.get("sender_name") or t(owner_lang, "unknown_sender"),
+        sender_username=new_data.get("sender_username"),
+        unknown_label=t(owner_lang, "unknown_sender"),
+    )
+
+    sent_time = format_timestamp((old_data or {}).get("date"))
+    edit_time = format_timestamp(new_data.get("date"))
+    timed_line = f"{t(owner_lang, 'timed_media_badge')}\n" if new_data.get("is_timed") else ""
+
+    report = (
+        f"{header} {t(owner_lang, 'edited_action')}\n"
+        f"{timed_line}"
+        f"🕒 {t(owner_lang, 'sent_at')}: <code>{sent_time}</code>\n"
+        f"✏️ {t(owner_lang, 'edited_at')}: <code>{edit_time}</code>\n\n"
+        f"Old:\n"
+        f"<blockquote>{old_text}</blockquote>\n\n"
+        f"New:\n"
+        f"<blockquote>{new_text}</blockquote>"
+        f"{get_footer()}"
+    )
+    await send_to_owner(
+        bot=bot,
+        conn_id=conn_id,
+        text=report,
+        media_type=new_data.get("media_type"),
+        file_id=new_data.get("file_id"),
+    )
+
+
+@dp.deleted_business_messages()
+async def on_deleted_business_messages(deleted: BusinessMessagesDeleted, bot: Bot) -> None:
+    conn_id = deleted.business_connection_id
+    chat_id = deleted.chat.id if deleted.chat else None
+    if not conn_id or chat_id is None:
+        return
+
+    owner_id = await resolve_owner_id(bot, conn_id)
+    owner_lang = get_user_lang(owner_id)
+
+    chat_title = deleted.chat.title or (
+        " ".join(p for p in [deleted.chat.first_name or "", deleted.chat.last_name or ""] if p).strip()
+        if deleted.chat.type == "private"
+        else f"{t(owner_lang, 'chat_prefix')} {chat_id}"
+    )
+
+    for msg_id in deleted.message_ids:
+        key = make_msg_key(conn_id, chat_id, msg_id)
+        cached = messages_cache.pop(key, None)
+
+        if cached:
+            text = cached.get("text") or ""
+            media_type = cached.get("media_type")
+            file_id = cached.get("file_id")
+            sender_id = cached.get("sender_id")
+
+            if owner_id is not None and sender_id == owner_id:
+                continue
+
+            header = format_user_header(
+                sender_id=sender_id,
+                sender_full_name=cached.get("sender_full_name") or cached.get("sender_name") or t(owner_lang, "unknown_sender"),
+                sender_username=cached.get("sender_username"),
+                unknown_label=t(owner_lang, "unknown_sender"),
+            )
+
+            body = html.escape(text) if text else (
+                format_media_label(owner_lang, media_type)
+                if media_type
+                else t(owner_lang, "content_unavailable")
+            )
+            sent_time = format_timestamp(cached.get("date"))
+            delete_time = datetime.utcnow().strftime("%d.%m.%Y %H:%M:%S")
+            timed_line = f"{t(owner_lang, 'timed_media_badge')}\n" if cached.get("is_timed") else ""
+
+            report = (
+                f"{header} {t(owner_lang, 'deleted_action')}\n"
+                f"{timed_line}"
+                f"🕒 {t(owner_lang, 'sent_at')}: <code>{sent_time}</code>\n"
+                f"🗑 {t(owner_lang, 'deleted_at')}: <code>{delete_time}</code>\n\n"
+                f"<blockquote>{body}</blockquote>"
+                f"{get_footer()}"
+            )
+            await send_to_owner(
+                bot=bot,
+                conn_id=conn_id,
+                text=report,
+                media_type=media_type,
+                file_id=file_id,
+            )
+        else:
+            header = format_user_header(
+                sender_id=chat_id if deleted.chat.type == "private" else None,
+                sender_full_name=chat_title,
+                sender_username=deleted.chat.username if deleted.chat else None,
+                unknown_label=t(owner_lang, "unknown_sender"),
+            )
+            delete_time = datetime.utcnow().strftime("%d.%m.%Y %H:%M:%S")
+            report = (
+                f"{header} {t(owner_lang, 'deleted_action')}\n"
+                f"🗑 {t(owner_lang, 'deleted_at')}: <code>{delete_time}</code>\n\n"
+                f"<blockquote>{t(owner_lang, 'deleted_not_cached', msg_id=msg_id)}</blockquote>"
+                f"{get_footer()}"
+            )
+            await send_to_owner(bot=bot, conn_id=conn_id, text=report)
+
+    save_json(STORAGE_FILE, messages_cache)
+
+
+async def main() -> None:
+    global bot_username_cache
+    bot = Bot(
+        token=BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    me = await bot.get_me()
+    bot_username_cache = me.username or ""
+    logger.info(f"Бот @{bot_username_cache} запущен в режиме polling...")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
