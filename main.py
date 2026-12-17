@@ -83,7 +83,7 @@ LOCALIZATION: dict[str, dict[str, object]] = {
             "🕵️‍♂️ <b>Этот бот создан, чтобы помогать вам в переписке.</b>\n\n"
             "<i>Возможности бота:</i>\n"
             "• Моментально пришлёт уведомление, если ваш собеседник изменит или удалит сообщение 🔔\n"
-            "• Скачает одноразовое (с таймером) фото или видео, которое пришлёт ваш собеседник 🕵️\n\n"
+            "• Мгновенно оповестит о входящем медиа с таймером / защитой и сохранит доступные медиафайлы 🕵️\n\n"
             "❓ <b>Подключить бот:</b>\n"
             "<blockquote>1. Нажмите кнопку \"🟢 Подключить\"\n"
             "2. Выберите \"Автоматизация чатов\" и напишите в поле для ввода: @{bot_username}</blockquote>"
@@ -100,7 +100,7 @@ LOCALIZATION: dict[str, dict[str, object]] = {
         ),
         "how_it_works": (
             "<b>Демонстрация работы бота</b>\n\n"
-            "<b>Видео 1:</b> Скачивание медиа с таймером\n"
+            "<b>Видео 1:</b> Мгновенное уведомление о медиа с таймером\n"
             "<b>Видео 2:</b> Уведомление об изменении сообщения собеседником\n"
             "<b>Видео 3:</b> Уведомление об удалении сообщения собеседником\n\n"
             "<b>Бот работает даже когда вы оффлайн!</b>"
@@ -127,9 +127,12 @@ LOCALIZATION: dict[str, dict[str, object]] = {
         "unknown_sender": "Неизвестный",
         "private_chat": "Личный чат",
         "chat_prefix": "Чат",
+        "incoming_timed_action": "прислал(а) медиа с таймером / защитой:",
+        "timed_file_restricted": "<i>Telegram не передаёт файл одноразовой «бомбочки» ботам через Bot API, но факт отправки зафиксирован мгновенно.</i>",
         "edited_action": "изменил(а) сообщение:",
         "deleted_action": "удалил(а) сообщение:",
         "sent_at": "Отправлено",
+        "received_at": "Получено",
         "edited_at": "Изменено",
         "deleted_at": "Удалено",
         "timed_media_badge": "⏱ <b>Одноразовое / с таймером</b>",
@@ -151,7 +154,7 @@ LOCALIZATION: dict[str, dict[str, object]] = {
             "🕵️‍♂️ <b>This bot is designed to help you in your chats.</b>\n\n"
             "<i>Bot features:</i>\n"
             "• Instantly sends a notification if your chat partner edits or deletes a message 🔔\n"
-            "• Saves view-once (self-destruct timer) photos or videos sent by your chat partner 🕵️\n\n"
+            "• Immediately alerts you about timed/protected media and saves available media files 🕵️\n\n"
             "❓ <b>Connect the bot:</b>\n"
             "<blockquote>1. Tap \"🟢 Connect\"\n"
             "2. Choose \"Chat Automation\" and enter: @{bot_username}</blockquote>"
@@ -168,7 +171,7 @@ LOCALIZATION: dict[str, dict[str, object]] = {
         ),
         "how_it_works": (
             "<b>Bot Demonstration</b>\n\n"
-            "<b>Video 1:</b> Saving self-destruct timer media\n"
+            "<b>Video 1:</b> Instant alert for timed/view-once media\n"
             "<b>Video 2:</b> Notification when a partner edits a message\n"
             "<b>Video 3:</b> Notification when a partner deletes a message\n\n"
             "<b>The bot works even when you are offline!</b>"
@@ -195,9 +198,12 @@ LOCALIZATION: dict[str, dict[str, object]] = {
         "unknown_sender": "Unknown",
         "private_chat": "Private chat",
         "chat_prefix": "Chat",
+        "incoming_timed_action": "sent timed / protected media:",
+        "timed_file_restricted": "<i>Telegram does not expose view-once timer files to bots via Bot API, but the event was logged immediately.</i>",
         "edited_action": "edited a message:",
         "deleted_action": "deleted a message:",
         "sent_at": "Sent",
+        "received_at": "Received",
         "edited_at": "Edited",
         "deleted_at": "Deleted",
         "timed_media_badge": "⏱ <b>View-once / self-destruct</b>",
@@ -219,7 +225,7 @@ LOCALIZATION: dict[str, dict[str, object]] = {
             "🕵️‍♂️ <b>Цей бот створений, щоб допомагати вам у листуванні.</b>\n\n"
             "<i>Можливості бота:</i>\n"
             "• Миттєво надішле сповіщення, якщо ваш співрозмовник змінить або видалить повідомлення 🔔\n"
-            "• Збереже одноразове (з таймером) фото або відео, яке надішле ваш співрозмовник 🕵️\n\n"
+            "• Одразу сповістить про вхідне медіа з таймером / захистом і збереже доступні медіафайли 🕵️\n\n"
             "❓ <b>Підключити бота:</b>\n"
             "<blockquote>1. Натисніть кнопку \"🟢 Підключити\"\n"
             "2. Оберіть \"Автоматизація чатів\" і введіть: @{bot_username}</blockquote>"
@@ -236,7 +242,7 @@ LOCALIZATION: dict[str, dict[str, object]] = {
         ),
         "how_it_works": (
             "<b>Демонстрація роботи бота</b>\n\n"
-            "<b>Відео 1:</b> Збереження медіа з таймером\n"
+            "<b>Відео 1:</b> Миттєве сповіщення про медіа з таймером\n"
             "<b>Відео 2:</b> Сповіщення про зміну повідомлення співрозмовником\n"
             "<b>Відео 3:</b> Сповіщення про видалення повідомлення співрозмовником\n\n"
             "<b>Бот працює навіть коли ви офлайн!</b>"
@@ -263,9 +269,12 @@ LOCALIZATION: dict[str, dict[str, object]] = {
         "unknown_sender": "Невідомий",
         "private_chat": "Особистий чат",
         "chat_prefix": "Чат",
+        "incoming_timed_action": "надіслав(ла) медіа з таймером / захистом:",
+        "timed_file_restricted": "<i>Telegram не передає файл одноразової «бомбочки» ботам через Bot API, але подію зафіксовано миттєво.</i>",
         "edited_action": "змінив(ла) повідомлення:",
         "deleted_action": "видалив(ла) повідомлення:",
         "sent_at": "Надіслано",
+        "received_at": "Отримано",
         "edited_at": "Змінено",
         "deleted_at": "Видалено",
         "timed_media_badge": "⏱ <b>Одноразове / з таймером</b>",
@@ -332,6 +341,20 @@ WELCOME_PHOTO_URL = os.getenv("WELCOME_PHOTO_URL", "").strip()
 PREVIEW_PHOTO_URL = os.getenv("PREVIEW_PHOTO_URL", "").strip()
 bot_username_cache: str = ""
 
+dp = Dispatcher()
+
+
+def build_main_keyboard(lang: str = "ru") -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=t(lang, "btn_connect"))],
+            [KeyboardButton(text=t(lang, "btn_how_it_works"))],
+            [KeyboardButton(text=t(lang, "btn_language"))],
+        ],
+        resize_keyboard=True,
+        input_field_placeholder=t(lang, "input_placeholder"),
+    )
+
 
 def make_msg_key(conn_id: str, chat_id: int, message_id: int) -> str:
     return f"{conn_id}:{chat_id}:{message_id}"
@@ -367,39 +390,10 @@ def extract_message_payload(msg: Message) -> dict:
     file_id = None
     is_timed = False
 
-    if msg.photo:
-        media_type = "photo"
-        file_id = msg.photo[-1].file_id
-        if getattr(msg, "has_media_spoiler", False):
-            media_type = "spoiler_photo"
-            is_timed = True
-    elif msg.video:
-        media_type = "video"
-        file_id = msg.video.file_id
-        if getattr(msg, "has_media_spoiler", False):
-            is_timed = True
-    elif msg.voice:
-        media_type = "voice"
-        file_id = msg.voice.file_id
-    elif msg.audio:
-        media_type = "audio"
-        file_id = msg.audio.file_id
-    elif msg.video_note:
-        media_type = "video_note"
-        file_id = msg.video_note.file_id
-    elif msg.document:
-        media_type = "document"
-        file_id = msg.document.file_id
-    elif msg.sticker:
-        media_type = "sticker"
-        file_id = msg.sticker.file_id
-    elif msg.animation:
-        media_type = "animation"
-        file_id = msg.animation.file_id
-        if getattr(msg, "has_media_spoiler", False):
-            is_timed = True
-
     if getattr(msg, "has_protected_content", False):
+        is_timed = True
+
+    if media_type and not file_id:
         is_timed = True
 
     sender_name = "Неизвестный"
@@ -518,22 +512,12 @@ async def send_to_owner(
         else:
             await bot.send_message(chat_id=owner_id, text=text)
     except Exception as e:
-        logger.error(f"Не удалось отправить уведомление пользователю {owner_id}: {e}")
-
-
-dp = Dispatcher()
-
-
-def build_main_keyboard(lang: str = "ru") -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text=t(lang, "btn_connect"))],
-            [KeyboardButton(text=t(lang, "btn_how_it_works"))],
-            [KeyboardButton(text=t(lang, "btn_language"))],
-        ],
-        resize_keyboard=True,
-        input_field_placeholder=t(lang, "input_placeholder"),
-    )
+        logger.error(f"Не удалось отправить медиа/уведомление пользователю {owner_id} (media_type={media_type}): {e}")
+        if media_type and file_id:
+            try:
+                await bot.send_message(chat_id=owner_id, text=text)
+            except Exception as fallback_err:
+                logger.error(f"Резервная отправка текста пользователю {owner_id} тоже не удалась: {fallback_err}")
 
 
 def build_language_keyboard(current_lang: str) -> InlineKeyboardMarkup:
@@ -727,12 +711,53 @@ async def on_business_message(message: Message, bot: Bot) -> None:
         return
 
     # Сразу убеждаемся, что владелец подключения сохранён
-    await resolve_owner_id(bot, conn_id)
+    owner_id = await resolve_owner_id(bot, conn_id)
+    sender_id = message.from_user.id if message.from_user else None
 
     payload = extract_message_payload(message)
     key = make_msg_key(conn_id, message.chat.id, message.message_id)
     messages_cache[key] = payload
     save_json(STORAGE_FILE, messages_cache)
+
+    # Мгновенное уведомление в бот, когда собеседник присылает медиа с таймером / защитой
+    if payload.get("is_timed") and (owner_id is None or sender_id != owner_id):
+        owner_lang = get_user_lang(owner_id)
+        header = format_user_header(
+            sender_id=payload.get("sender_id"),
+            sender_full_name=payload.get("sender_full_name")
+            or payload.get("sender_name")
+            or t(owner_lang, "unknown_sender"),
+            sender_username=payload.get("sender_username"),
+            unknown_label=t(owner_lang, "unknown_sender"),
+        )
+        sent_time = format_timestamp(payload.get("date"))
+        media_label = (
+            format_media_label(owner_lang, payload.get("media_type"))
+            if payload.get("media_type")
+            else t(owner_lang, "content_unavailable")
+        )
+        caption_part = f"\n{html.escape(payload['text'])}" if payload.get("text") else ""
+        restriction_note = (
+            f"\n\n{t(owner_lang, 'timed_file_restricted')}"
+            if not payload.get("file_id")
+            else ""
+        )
+
+        instant_report = (
+            f"{header} {t(owner_lang, 'incoming_timed_action')}\n"
+            f"{t(owner_lang, 'timed_media_badge')}\n"
+            f"🕒 {t(owner_lang, 'sent_at')}: <code>{sent_time}</code>\n\n"
+            f"<blockquote>{media_label}{caption_part}</blockquote>"
+            f"{restriction_note}"
+            f"{get_footer()}"
+        )
+        await send_to_owner(
+            bot=bot,
+            conn_id=conn_id,
+            text=instant_report,
+            media_type=payload.get("media_type"),
+            file_id=payload.get("file_id"),
+        )
 
 
 @dp.edited_business_message()
@@ -752,7 +777,6 @@ async def on_edited_business_message(message: Message, bot: Bot) -> None:
     messages_cache[key] = new_data
     save_json(STORAGE_FILE, messages_cache)
 
-    # Не отправляем уведомление, если сообщение отредактировал сам владелец аккаунта
     if owner_id is not None and sender_id == owner_id:
         return
 
@@ -824,7 +848,6 @@ async def on_deleted_business_messages(deleted: BusinessMessagesDeleted, bot: Bo
             file_id = cached.get("file_id")
             sender_id = cached.get("sender_id")
 
-            # Не отправляем уведомление, если удалил сам владелец аккаунта
             if owner_id is not None and sender_id == owner_id:
                 continue
 
