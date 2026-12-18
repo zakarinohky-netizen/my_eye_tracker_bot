@@ -3,7 +3,9 @@ import html
 import json
 import logging
 import os
+import threading
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
@@ -919,8 +921,26 @@ async def on_deleted_business_messages(deleted: BusinessMessagesDeleted, bot: Bo
     save_json(STORAGE_FILE, messages_cache)
 
 
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        pass
+
+
+def run_health_server() -> None:
+    port = int(os.getenv("PORT", "8080"))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server.serve_forever()
+
+
 async def main() -> None:
     global bot_username_cache
+    threading.Thread(target=run_health_server, daemon=True).start()
+
     bot = Bot(
         token=BOT_TOKEN,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
