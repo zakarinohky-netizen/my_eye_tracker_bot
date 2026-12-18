@@ -492,16 +492,20 @@ async def send_to_owner(
         logger.warning(f"Не найден user_id владельца для подключения {conn_id}, уведомление не отправлено.")
         return
 
+    # Пытаемся отправить сначала как фото/видео (не как документ),
+    # если Telegram запрещает (SelfDestructingPhoto) — пробуем document.
     try:
         if media_type in ("photo", "spoiler_photo") and file_id:
             try:
                 await bot.send_photo(chat_id=owner_id, photo=file_id, caption=text[:1024] if text else None)
-            except Exception:
+            except Exception as e:
+                logger.warning(f"send_photo failed ({e}), trying document")
                 await bot.send_document(chat_id=owner_id, document=file_id, caption=text[:1024] if text else None)
         elif media_type == "video" and file_id:
             try:
                 await bot.send_video(chat_id=owner_id, video=file_id, caption=text[:1024] if text else None)
-            except Exception:
+            except Exception as e:
+                logger.warning(f"send_video failed ({e}), trying document")
                 await bot.send_document(chat_id=owner_id, document=file_id, caption=text[:1024] if text else None)
         elif media_type == "voice" and file_id:
             await bot.send_voice(chat_id=owner_id, voice=file_id, caption=text[:1024] if text else None)
