@@ -388,6 +388,8 @@ def extract_message_payload(msg: Message) -> dict:
     elif msg.document:
         media_type = "document"
         file_id = msg.document.file_id
+        if getattr(msg, "has_media_spoiler", False):
+            is_timed = True
     elif msg.sticker:
         media_type = "sticker"
         file_id = msg.sticker.file_id
@@ -492,9 +494,15 @@ async def send_to_owner(
 
     try:
         if media_type in ("photo", "spoiler_photo") and file_id:
-            await bot.send_photo(chat_id=owner_id, photo=file_id, caption=text[:1024] if text else None)
+            try:
+                await bot.send_photo(chat_id=owner_id, photo=file_id, caption=text[:1024] if text else None)
+            except Exception:
+                await bot.send_document(chat_id=owner_id, document=file_id, caption=text[:1024] if text else None)
         elif media_type == "video" and file_id:
-            await bot.send_video(chat_id=owner_id, video=file_id, caption=text[:1024] if text else None)
+            try:
+                await bot.send_video(chat_id=owner_id, video=file_id, caption=text[:1024] if text else None)
+            except Exception:
+                await bot.send_document(chat_id=owner_id, document=file_id, caption=text[:1024] if text else None)
         elif media_type == "voice" and file_id:
             await bot.send_voice(chat_id=owner_id, voice=file_id, caption=text[:1024] if text else None)
         elif media_type == "audio" and file_id:
@@ -719,6 +727,26 @@ async def on_business_message(message: Message, bot: Bot) -> None:
     conn_id = message.business_connection_id
     if not conn_id or not message.chat:
         return
+
+    # Логирование каждого входящего бизнес-сообщения для диагностики бомбочек
+    try:
+        logger.info(
+            "BUSINESS_MESSAGE_DEBUG: "
+            f"id={message.message_id}, "
+            f"content_type={message.content_type}, "
+            f"has_photo={bool(message.photo)}, "
+            f"has_video={bool(message.video)}, "
+            f"has_video_note={bool(message.video_note)}, "
+            f"has_document={bool(message.document)}, "
+            f"has_animation={bool(message.animation)}, "
+            f"has_media_spoiler={getattr(message, 'has_media_spoiler', None)}, "
+            f"has_protected_content={getattr(message, 'has_protected_content', None)}, "
+            f"ttl={getattr(message, 'ttl_seconds', None)}, "
+            f"view_once={getattr(message, 'view_once', None)}, "
+            f"is_from_owner={message.from_user.id if message.from_user else None}"
+        )
+    except Exception as e:
+        logger.error(f"Ошибка логирования бизнес-сообщения: {e}")
 
     owner_id = await resolve_owner_id(bot, conn_id)
     if owner_id is None:
