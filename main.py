@@ -728,7 +728,6 @@ async def on_business_message(message: Message, bot: Bot) -> None:
     if not conn_id or not message.chat:
         return
 
-    # --- Диагностика ответа на сообщение (reply) ---
     if message.reply_to_message:
         r = message.reply_to_message
         logger.info(
@@ -743,26 +742,6 @@ async def on_business_message(message: Message, bot: Bot) -> None:
             f"has_protected_content={getattr(r, 'has_protected_content', None)}"
         )
 
-    # --- Диагностика любого входящего бизнес-сообщения ---
-    try:
-        logger.info(
-            "BUSINESS_MESSAGE_DEBUG: "
-            f"id={message.message_id}, "
-            f"content_type={message.content_type}, "
-            f"has_photo={bool(message.photo)}, "
-            f"has_video={bool(message.video)}, "
-            f"has_video_note={bool(message.video_note)}, "
-            f"has_document={bool(message.document)}, "
-            f"has_animation={bool(message.animation)}, "
-            f"has_media_spoiler={getattr(message, 'has_media_spoiler', None)}, "
-            f"has_protected_content={getattr(message, 'has_protected_content', None)}, "
-            f"ttl={getattr(message, 'ttl_seconds', None)}, "
-            f"view_once={getattr(message, 'view_once', None)}, "
-            f"from_user_id={message.from_user.id if message.from_user else None}"
-        )
-    except Exception as e:
-        logger.error(f"Ошибка логирования бизнес-сообщения: {e}")
-
     owner_id = await resolve_owner_id(bot, conn_id)
     if owner_id is None:
         return
@@ -774,7 +753,6 @@ async def on_business_message(message: Message, bot: Bot) -> None:
     messages_cache[key] = payload
     save_json(STORAGE_FILE, messages_cache)
 
-    # 1. Владелец ответил на сообщение — проверяем, не бомбочка ли это
     if sender_id == owner_id and message.reply_to_message:
         reply_msg = message.reply_to_message
         reply_key = make_msg_key(conn_id, message.chat.id, reply_msg.message_id)
@@ -813,7 +791,6 @@ async def on_business_message(message: Message, bot: Bot) -> None:
             )
         return
 
-    # 2. Сообщение от собеседника и оно одноразовое — пробуем переслать сразу
     if sender_id != owner_id:
         is_timed = bool(payload.get("is_timed")) or bool(
             getattr(message, "ttl_seconds", None) or getattr(message, "view_once", False)
