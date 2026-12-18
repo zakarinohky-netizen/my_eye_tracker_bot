@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import threading
+import uuid
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -16,6 +17,7 @@ from aiogram.types import (
     BusinessConnection,
     BusinessMessagesDeleted,
     CallbackQuery,
+    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
@@ -35,6 +37,9 @@ if not BOT_TOKEN:
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "./data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+MEDIA_DIR = DATA_DIR / "media"
+MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+
 STORAGE_FILE = DATA_DIR / "business_cache.json"
 CONNECTIONS_FILE = DATA_DIR / "business_connections.json"
 LANGUAGES_FILE = DATA_DIR / "user_languages.json"
@@ -480,6 +485,20 @@ async def resolve_owner_id(bot: Bot, conn_id: str) -> int | None:
     return None
 
 
+async def download_telegram_file(bot: Bot, file_id: str) -> Path | None:
+    try:
+        tg_file = await bot.get_file(file_id)
+        ext = Path(tg_file.file_path).suffix if tg_file.file_path else ""
+        if not ext:
+            ext = ".bin"
+        dest = MEDIA_DIR / f"{uuid.uuid4().hex}{ext}"
+        await bot.download_file(tg_file.file_path, destination=dest)
+        return dest
+    except Exception as e:
+        logger.error(f"Не удалось скачать файл {file_id}: {e}")
+        return None
+
+
 async def send_to_owner(
     bot: Bot,
     conn_id: str,
@@ -492,22 +511,50 @@ async def send_to_owner(
         logger.warning(f"Не найден user_id владельца для подключения {conn_id}, уведомление не отправлено.")
         return
 
-    # Пытаемся отправить сначала как фото/видео (не как документ),
-    # если Telegram запрещает (SelfDestructingPhoto) — пробуем document.
     try:
         if media_type in ("photo", "spoiler_photo") and file_id:
             try:
                 await bot.send_photo(chat_id=owner_id, photo=file_id, caption=text[:1024] if text else None)
+                return
             except Exception as e:
-                logger.warning(f"send_photo failed ({e}), trying document")
-                await bot.send_document(chat_id=owner_id, document=file_id, caption=text[:1024] if text else None)
-        elif media_type == "video" and file_id:
+                logger.warning(f"send_photo by file_id failed ({e}), downloading and resending")
+            local_path = await download_telegram_file(bot, file_id)
+            if local_path and local_path.exists():
+                try:
+                    await bot.send_photo(chat_id=owner_id, photo=FSInputFile(local_path), caption=text[:1024] if text else None)
+                    return
+                except Exception as e:
+                    logger.warning(f"send_photo from file failed ({e}), trying document")
+                try:
+                    await bot.send_document(chat_id=owner_id, document=FSInputFile(local_path), caption=text[:1024] if text else None)
+                    return
+                except Exception as e:
+                    logger.warning(f"send_document from file failed ({e})")
+            await bot.send_message(chat_id=owner_id, text=text)
+            return
+
+        if media_type == "video" and file_id:
             try:
                 await bot.send_video(chat_id=owner_id, video=file_id, caption=text[:1024] if text else None)
+                return
             except Exception as e:
-                logger.warning(f"send_video failed ({e}), trying document")
-                await bot.send_document(chat_id=owner_id, document=file_id, caption=text[:1024] if text else None)
-        elif media_type == "voice" and file_id:
+                logger.warning(f"send_video by file_id failed ({e}), downloading and resending")
+            local_path = await download_telegram_file(bot, file_id)
+            if local_path and local_path.exists():
+                try:
+                    await bot.send_video(chat_id=owner_id, video=FSInputFile(local_path), caption=text[:1024] if text else None)
+                    return
+                except Exception as e:
+                    logger.warning(f"send_video from file failed ({e}), trying document")
+                try:
+                    await bot.send_document(chat_id=owner_id, document=FSInputFile(local_path), caption=text[:1024] if text else None)
+                    return
+                except Exception as e:
+                    logger.warning(f"send_document from file failed ({e})")
+            await bot.send_message(chat_id=owner_id, text=text)
+            return
+
+        if media_type == "voice" and file_id:
             await bot.send_voice(chat_id=owner_id, voice=file_id, caption=text[:1024] if text else None)
         elif media_type == "audio" and file_id:
             await bot.send_audio(chat_id=owner_id, audio=file_id, caption=text[:1024] if text else None)
