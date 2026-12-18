@@ -734,19 +734,17 @@ async def on_business_message(message: Message, bot: Bot) -> None:
 
     sender_id = message.from_user.id if message.from_user else None
 
-    # Сохраняем любое входящее сообщение в кеш (в том числе бомбочки)
     payload = extract_message_payload(message)
     key = make_msg_key(conn_id, message.chat.id, message.message_id)
     messages_cache[key] = payload
     save_json(STORAGE_FILE, messages_cache)
 
-    # Если владелец отвечает на сообщение (например, на бомбочку) — проверяем reply_to_message
+    # 1. Если владелец ответил на сообщение — проверяем, не бомбочка ли это
     if sender_id == owner_id and message.reply_to_message:
         reply_msg = message.reply_to_message
         reply_key = make_msg_key(conn_id, message.chat.id, reply_msg.message_id)
         cached = messages_cache.get(reply_key)
 
-        # Берём данные из кеша, либо из самого reply_to_message, если Telegram отдал вложение
         reply_payload = extract_message_payload(reply_msg)
         media_type = reply_payload.get("media_type") or (cached or {}).get("media_type")
         file_id = reply_payload.get("file_id") or (cached or {}).get("file_id")
@@ -780,7 +778,7 @@ async def on_business_message(message: Message, bot: Bot) -> None:
             )
         return
 
-    # Если сообщение от собеседника и оно одноразовое — сразу пытаемся переслать
+    # 2. Если сообщение от собеседника и оно одноразовое — пытаемся переслать сразу
     if sender_id != owner_id:
         is_timed = bool(payload.get("is_timed")) or bool(
             getattr(message, "ttl_seconds", None) or getattr(message, "view_once", False)
