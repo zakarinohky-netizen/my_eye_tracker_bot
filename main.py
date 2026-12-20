@@ -5,7 +5,7 @@ import logging
 import os
 import threading
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -21,7 +21,9 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
+    LabeledPrice,
     Message,
+    PreCheckoutQuery,
     ReplyKeyboardMarkup,
 )
 
@@ -35,6 +37,9 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
     raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
 
+SUBSCRIPTION_PRICE_STARS = 100
+SUBSCRIPTION_DAYS = 30
+
 DATA_DIR = Path(os.getenv("DATA_DIR", "./data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 MEDIA_DIR = DATA_DIR / "media"
@@ -43,6 +48,7 @@ MEDIA_DIR.mkdir(parents=True, exist_ok=True)
 STORAGE_FILE = DATA_DIR / "business_cache.json"
 CONNECTIONS_FILE = DATA_DIR / "business_connections.json"
 LANGUAGES_FILE = DATA_DIR / "user_languages.json"
+SUBSCRIPTIONS_FILE = DATA_DIR / "subscriptions.json"
 
 
 def load_json(path: Path, default: dict) -> dict:
@@ -71,6 +77,24 @@ connections: dict[str, dict] = load_json(CONNECTIONS_FILE, {})
 messages_cache: dict[str, dict] = load_json(STORAGE_FILE, {})
 notified_timed: dict[str, bool] = {}
 user_languages: dict[str, str] = load_json(LANGUAGES_FILE, {})
+subscriptions: dict[str, str] = load_json(SUBSCRIPTIONS_FILE, {})
+
+
+def is_subscribed(user_id: int) -> bool:
+    exp = subscriptions.get(str(user_id))
+    if not exp:
+        return False
+    try:
+        return datetime.fromisoformat(exp) > datetime.now(timezone.utc)
+    except Exception:
+        return False
+
+
+def grant_subscription(user_id: int, days: int = SUBSCRIPTION_DAYS) -> None:
+    until = datetime.now(timezone.utc) + timedelta(days=days)
+    subscriptions[str(user_id)] = until.isoformat()
+    save_json(SUBSCRIPTIONS_FILE, subscriptions)
+
 
 SUPPORTED_LANGUAGES = ("ru", "en", "uk")
 
@@ -80,6 +104,7 @@ LOCALIZATION: dict[str, dict[str, object]] = {
         "btn_connect": "🟢 Подключить",
         "btn_how_it_works": "🤓 Как работает бот?",
         "btn_language": "🌐 Язык",
+        "btn_subscribe": "⭐ Подписка",
         "input_placeholder": "Сообщение",
         "welcome": (
             "<b>Добро пожаловать!</b>\n"
@@ -114,6 +139,12 @@ LOCALIZATION: dict[str, dict[str, object]] = {
             "• При удалении сообщения бот пришлёт сохранённый текст или медиа из кеша\n"
             "• Задайте <code>PREVIEW_PHOTO_URL</code> в Railway Variables, чтобы прикладывать картинку сюда"
         ),
+        "subscribe_info": (
+            "<b>⭐ Подписка на бота</b>\n\n"
+            "Стоимость: <b>{price} Telegram Stars</b> на <b>{days} дней</b>.\n\n"
+            "Нажмите /subscribe, чтобы оплатить."
+        ),
+        "subscribe_paid": "✅ Подписка активна до {until}",
         "choose_lang": "🌐 <b>Выберите язык интерфейса:</b>\nChoose interface language:\nОберіть мову інтерфейсу:",
         "lang_changed": "✅ Язык изменён на",
         "media_types": {
@@ -148,6 +179,7 @@ LOCALIZATION: dict[str, dict[str, object]] = {
         "btn_connect": "🟢 Connect",
         "btn_how_it_works": "🤓 How does it work?",
         "btn_language": "🌐 Language",
+        "btn_subscribe": "⭐ Subscription",
         "input_placeholder": "Message",
         "welcome": (
             "<b>Welcome!</b>\n"
@@ -182,6 +214,12 @@ LOCALIZATION: dict[str, dict[str, object]] = {
             "• When a message is deleted, the bot sends cached text or media\n"
             "• Set <code>PREVIEW_PHOTO_URL</code> in Railway Variables to attach an image here"
         ),
+        "subscribe_info": (
+            "<b>⭐ Bot Subscription</b>\n\n"
+            "Price: <b>{price} Telegram Stars</b> for <b>{days} days</b>.\n\n"
+            "Send /subscribe to pay."
+        ),
+        "subscribe_paid": "✅ Subscription active until {until}",
         "choose_lang": "🌐 <b>Choose interface language:</b>\nВыберите язык интерфейса:\nОберіть мову інтерфейсу:",
         "lang_changed": "✅ Language changed to",
         "media_types": {
@@ -216,6 +254,7 @@ LOCALIZATION: dict[str, dict[str, object]] = {
         "btn_connect": "🟢 Підключити",
         "btn_how_it_works": "🤓 Як працює бот?",
         "btn_language": "🌐 Мова",
+        "btn_subscribe": "⭐ Підписка",
         "input_placeholder": "Повідомлення",
         "welcome": (
             "<b>Вітаємо!</b>\n"
@@ -250,6 +289,12 @@ LOCALIZATION: dict[str, dict[str, object]] = {
             "• Під час видалення повідомлення бот надішле збережений текст або медіа з кешу\n"
             "• Вкажіть <code>PREVIEW_PHOTO_URL</code> у Railway Variables, щоб додавати сюди картинку"
         ),
+        "subscribe_info": (
+            "<b>⭐ Підписка на бота</b>\n\n"
+            "Вартість: <b>{price} Telegram Stars</b> на <b>{days} днів</b>.\n\n"
+            "Надішліть /subscribe, щоб оплатити."
+        ),
+        "subscribe_paid": "✅ Підписка активна до {until}",
         "choose_lang": "🌐 <b>Оберіть мову інтерфейсу:</b>\nВыберите язык интерфейса:\nChoose interface language:",
         "lang_changed": "✅ Мову змінено на",
         "media_types": {
@@ -582,6 +627,7 @@ def build_main_keyboard(lang: str = "ru") -> ReplyKeyboardMarkup:
         keyboard=[
             [KeyboardButton(text=t(lang, "btn_connect"))],
             [KeyboardButton(text=t(lang, "btn_how_it_works"))],
+            [KeyboardButton(text=t(lang, "btn_subscribe"))],
             [KeyboardButton(text=t(lang, "btn_language"))],
         ],
         resize_keyboard=True,
@@ -662,6 +708,45 @@ async def cmd_preview(message: Message, bot: Bot) -> None:
     except Exception as e:
         logger.warning(f"Не удалось отправить превью с картинкой ({e}), отправляю текстом.")
         await message.answer(text=caption, reply_markup=keyboard)
+
+
+@dp.message(Command("subscribe"))
+async def cmd_subscribe(message: Message, bot: Bot) -> None:
+    user_id = message.from_user.id if message.from_user else None
+    lang_code = message.from_user.language_code if message.from_user else None
+    lang = get_user_lang(user_id, lang_code)
+
+    if user_id is not None and is_subscribed(user_id):
+        until = subscriptions.get(str(user_id), "")
+        await message.answer(t(lang, "subscribe_paid", until=format_timestamp(until)))
+        return
+
+    await bot.send_invoice(
+        chat_id=message.chat.id,
+        title="Подписка на бота",
+        description=f"Доступ к функциям на {SUBSCRIPTION_DAYS} дней",
+        payload="sub_30_days",
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice(label="Подписка", amount=SUBSCRIPTION_PRICE_STARS)],
+    )
+
+
+@dp.pre_checkout_query()
+async def pre_checkout(q: PreCheckoutQuery, bot: Bot) -> None:
+    await bot.answer_pre_checkout_query(q.id, ok=True)
+
+
+@dp.message(F.successful_payment)
+async def successful_payment(message: Message, bot: Bot) -> None:
+    user_id = message.from_user.id if message.from_user else None
+    lang_code = message.from_user.language_code if message.from_user else None
+    lang = get_user_lang(user_id, lang_code)
+
+    if user_id is not None:
+        grant_subscription(user_id, SUBSCRIPTION_DAYS)
+        until = subscriptions.get(str(user_id), "")
+        await message.answer(t(lang, "subscribe_paid", until=format_timestamp(until)))
 
 
 @dp.callback_query(F.data.startswith("set_lang:"))
@@ -753,6 +838,24 @@ async def btn_language(message: Message) -> None:
     )
 
 
+@dp.message(
+    F.text.in_(
+        [
+            str(LOCALIZATION["ru"]["btn_subscribe"]),
+            str(LOCALIZATION["en"]["btn_subscribe"]),
+            str(LOCALIZATION["uk"]["btn_subscribe"]),
+        ]
+    )
+)
+async def btn_subscribe(message: Message) -> None:
+    user_id = message.from_user.id if message.from_user else None
+    lang_code = message.from_user.language_code if message.from_user else None
+    lang = get_user_lang(user_id, lang_code)
+    await message.answer(
+        text=t(lang, "subscribe_info", price=SUBSCRIPTION_PRICE_STARS, days=SUBSCRIPTION_DAYS),
+    )
+
+
 @dp.business_connection()
 async def on_business_connection(connection: BusinessConnection) -> None:
     conn_id = connection.id
@@ -796,6 +899,9 @@ async def on_business_message(message: Message, bot: Bot) -> None:
 
     owner_id = await resolve_owner_id(bot, conn_id)
     if owner_id is None:
+        return
+
+    if not is_subscribed(owner_id):
         return
 
     sender_id = message.from_user.id if message.from_user else None
@@ -915,6 +1021,11 @@ async def on_edited_business_message(message: Message, bot: Bot) -> None:
         return
 
     owner_id = await resolve_owner_id(bot, conn_id)
+    if owner_id is None:
+        return
+    if not is_subscribed(owner_id):
+        return
+
     sender_id = message.from_user.id if message.from_user else None
     owner_lang = get_user_lang(owner_id)
 
@@ -978,6 +1089,11 @@ async def on_deleted_business_messages(deleted: BusinessMessagesDeleted, bot: Bo
         return
 
     owner_id = await resolve_owner_id(bot, conn_id)
+    if owner_id is None:
+        return
+    if not is_subscribed(owner_id):
+        return
+
     owner_lang = get_user_lang(owner_id)
 
     chat_title = deleted.chat.title or (
