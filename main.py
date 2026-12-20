@@ -781,6 +781,7 @@ async def on_business_message(message: Message, bot: Bot) -> None:
 
     if message.reply_to_message:
         r = message.reply_to_message
+        logger.info(f"REPLY_RAW: {r}")
         logger.info(
             f"REPLY_DEBUG: reply_id={r.message_id}, "
             f"content_type={r.content_type}, "
@@ -811,6 +812,7 @@ async def on_business_message(message: Message, bot: Bot) -> None:
 
         direct_media_type = None
         direct_file_id = None
+
         if reply_msg.voice:
             direct_media_type = "voice"
             direct_file_id = reply_msg.voice.file_id
@@ -820,6 +822,12 @@ async def on_business_message(message: Message, bot: Bot) -> None:
         elif reply_msg.audio:
             direct_media_type = "audio"
             direct_file_id = reply_msg.audio.file_id
+        elif reply_msg.photo:
+            direct_media_type = "photo"
+            direct_file_id = reply_msg.photo[-1].file_id
+        elif reply_msg.video:
+            direct_media_type = "video"
+            direct_file_id = reply_msg.video.file_id
 
         reply_payload = extract_message_payload(reply_msg)
         media_type = direct_media_type or reply_payload.get("media_type") or (cached or {}).get("media_type")
@@ -827,15 +835,14 @@ async def on_business_message(message: Message, bot: Bot) -> None:
         is_timed = bool(reply_payload.get("is_timed")) or bool((cached or {}).get("is_timed"))
 
         logger.info(
-            f"REPLY_CHECK: media_type={media_type}, "
-            f"cached_type={(cached or {}).get('media_type')}, "
-            f"direct={direct_media_type}"
+            f"REPLY_CHECK: direct={direct_media_type}, "
+            f"media_type={media_type}, cached_type={(cached or {}).get('media_type')}"
         )
 
-        if media_type in ("voice", "video_note"):
+        if media_type in ("voice", "video_note", "audio"):
             return
 
-        if media_type and file_id and media_type in ("photo", "spoiler_photo", "video"):
+        if media_type in ("photo", "spoiler_photo", "video") and file_id:
             owner_lang = get_user_lang(owner_id)
             header = format_user_header(
                 sender_id=(cached or {}).get("sender_id") or reply_payload.get("sender_id"),
