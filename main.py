@@ -814,6 +814,10 @@ async def on_business_message(message: Message, bot: Bot) -> None:
         file_id = reply_payload.get("file_id") or (cached or {}).get("file_id")
         is_timed = bool(reply_payload.get("is_timed")) or bool((cached or {}).get("is_timed"))
 
+        # Новое правило: если ответили на кружок или голосовое — НЕ пересылаем его
+        if media_type in ("voice", "video_note"):
+            return
+
         if media_type and file_id:
             owner_lang = get_user_lang(owner_id)
             header = format_user_header(
