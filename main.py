@@ -785,8 +785,8 @@ async def on_business_message(message: Message, bot: Bot) -> None:
             f"REPLY_DEBUG: reply_id={r.message_id}, "
             f"content_type={r.content_type}, "
             f"photo={bool(r.photo)}, video={bool(r.video)}, "
-            f"video_note={bool(r.video_note)}, document={bool(r.document)}, "
-            f"animation={bool(r.animation)}, "
+            f"voice={bool(r.voice)}, video_note={bool(r.video_note)}, "
+            f"document={bool(r.document)}, animation={bool(r.animation)}, "
             f"ttl={getattr(r, 'ttl_seconds', None)}, "
             f"view_once={getattr(r, 'view_once', None)}, "
             f"has_media_spoiler={getattr(r, 'has_media_spoiler', None)}, "
@@ -809,16 +809,33 @@ async def on_business_message(message: Message, bot: Bot) -> None:
         reply_key = make_msg_key(conn_id, message.chat.id, reply_msg.message_id)
         cached = messages_cache.get(reply_key)
 
+        direct_media_type = None
+        direct_file_id = None
+        if reply_msg.voice:
+            direct_media_type = "voice"
+            direct_file_id = reply_msg.voice.file_id
+        elif reply_msg.video_note:
+            direct_media_type = "video_note"
+            direct_file_id = reply_msg.video_note.file_id
+        elif reply_msg.audio:
+            direct_media_type = "audio"
+            direct_file_id = reply_msg.audio.file_id
+
         reply_payload = extract_message_payload(reply_msg)
-        media_type = reply_payload.get("media_type") or (cached or {}).get("media_type")
-        file_id = reply_payload.get("file_id") or (cached or {}).get("file_id")
+        media_type = direct_media_type or reply_payload.get("media_type") or (cached or {}).get("media_type")
+        file_id = direct_file_id or reply_payload.get("file_id") or (cached or {}).get("file_id")
         is_timed = bool(reply_payload.get("is_timed")) or bool((cached or {}).get("is_timed"))
 
-        # Новое правило: если ответили на кружок или голосовое — НЕ пересылаем его
+        logger.info(
+            f"REPLY_CHECK: media_type={media_type}, "
+            f"cached_type={(cached or {}).get('media_type')}, "
+            f"direct={direct_media_type}"
+        )
+
         if media_type in ("voice", "video_note"):
             return
 
-        if media_type and file_id:
+        if media_type and file_id and media_type in ("photo", "spoiler_photo", "video"):
             owner_lang = get_user_lang(owner_id)
             header = format_user_header(
                 sender_id=(cached or {}).get("sender_id") or reply_payload.get("sender_id"),
